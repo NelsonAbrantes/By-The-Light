@@ -3,7 +3,7 @@
 ## Notes: Paladin blessings, auras and Righteous Fury: who gives what, and one click to buff whoever needs it. Works with PallyPower. For WoW: Forever.
 ## Author: Rethz
 ## IconTexture: Interface\Icons\Spell_Holy_FistOfJustice
-## Version: 0.1.0
+## Version: 0.1.1
 ## SavedVariables: ByTheLightDB
 
 ByTheLight.lua

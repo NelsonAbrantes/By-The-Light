@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Removed Blessing of Salvation and Blessing of Light, which are not in WoW: Forever.
+
 ## 0.1.0
 
 First release.

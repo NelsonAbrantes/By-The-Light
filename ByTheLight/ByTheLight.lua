@@ -66,12 +66,14 @@ local CLASSES = { "WARRIOR", "ROGUE", "PRIEST", "DRUID", "PALADIN", "HUNTER", "M
 local CLASS_INDEX = {}
 for i, class in ipairs(CLASSES) do CLASS_INDEX[class] = i end
 
+-- (4 and 5 were Salvation and Light: Forever doesn't have them, but the
+-- numbers stay, for the messages)
 local BLESSING_IDS = {
   19742, -- 1 Blessing of Wisdom
   19740, -- 2 Blessing of Might
   20217, -- 3 Blessing of Kings
-  1038,  -- 4 Blessing of Salvation
-  19977, -- 5 Blessing of Light
+  false, -- 4
+  false, -- 5
   20911, -- 6 Blessing of Sanctuary
 }
 -- The Greater Blessings: the whole class of the group at once, for a Symbol
@@ -80,8 +82,8 @@ local GREATER_IDS = {
   25894, -- 1 Greater Blessing of Wisdom
   25782, -- 2 Greater Blessing of Might
   25898, -- 3 Greater Blessing of Kings
-  25895, -- 4 Greater Blessing of Salvation
-  25890, -- 5 Greater Blessing of Light
+  false, -- 4
+  false, -- 5
   25899, -- 6 Greater Blessing of Sanctuary
 }
 local SYMBOL_OF_KINGS = 21177
@@ -109,20 +111,17 @@ local SEAL_IDS = {
   20375,   -- Seal of Command
   1311656, -- Seal of Fury (Forever's tank seal)
 }
--- Tanks don't want Salvation (less threat): they get one of these instead
-local TANK_BLESSINGS = { 3, 6, 5, 2, 1 } -- Kings, Sanctuary, Light, Might, Wisdom
-
 -- Auto-assign: the blessings each class wants, best first
 local PRIORITY = {
-  WARRIOR = { 3, 2, 5, 6 },    -- Kings, Might, Light, Sanctuary
-  ROGUE   = { 3, 2, 4, 5 },    -- Kings, Might, Salvation, Light
-  PRIEST  = { 1, 3, 4, 5 },    -- Wisdom, Kings, Salvation, Light
-  DRUID   = { 3, 1, 2, 4, 5 },
-  PALADIN = { 1, 3, 2, 4, 5 },
-  HUNTER  = { 3, 1, 4, 5 },
-  MAGE    = { 1, 3, 4, 5 },
-  WARLOCK = { 1, 3, 4, 5 },
-  SHAMAN  = { 1, 3, 2, 4, 5 },
+  WARRIOR = { 3, 2, 6 }, -- Kings, Might, Sanctuary
+  ROGUE   = { 3, 2 },    -- Kings, Might
+  PRIEST  = { 1, 3 },    -- Wisdom, Kings
+  DRUID   = { 3, 1, 2 },
+  PALADIN = { 1, 3, 2 },
+  HUNTER  = { 3, 1 },
+  MAGE    = { 1, 3 },
+  WARLOCK = { 1, 3 },
+  SHAMAN  = { 1, 3, 2 },
 }
 local AURA_PRIORITY = { 1, 2, 3, 7, 4, 5, 6 }
 
@@ -216,6 +215,7 @@ local function IsKnown(name)
 end
 
 local function Resolve(entry, id)
+  if not id then entry.known = false return end
   local info = SpellInfo(id)
   entry.name = info and info.name or entry.name
   entry.icon = info and info.iconID or entry.icon
@@ -406,11 +406,18 @@ local function ClearAll(who)
   end
 end
 
+-- A blessing's number from a message or the saved data (0: none, or one
+-- Forever doesn't have)
+local function Blessing(value)
+  value = tonumber(value) or 0
+  return BLESSING_IDS[value] and value or 0
+end
+
 local function ParseAssignString(paladin, text)
   local list = Ensure(assign, paladin)
   for class = 1, #CLASSES do
     local c = text:sub(class, class)
-    list[class] = tonumber(c) or 0
+    list[class] = Blessing(c)
   end
 end
 
@@ -437,8 +444,8 @@ local function OnMessage(sender, msg)
   if numbers then
     local info = { blessings = {}, auras = (pallys[sender] and pallys[sender].auras) or {},
       freeassign = pallys[sender] and pallys[sender].freeassign }
-    for i = 1, 6 do
-      if numbers:sub(i * 2 - 1, i * 2 - 1) ~= "n" and numbers:sub(i * 2 - 1, i * 2 - 1) ~= "" then
+    for i = 1, #BLESSING_IDS do
+      if BLESSING_IDS[i] and numbers:sub(i * 2 - 1, i * 2 - 1) ~= "n" and numbers:sub(i * 2 - 1, i * 2 - 1) ~= "" then
         info.blessings[i] = true
       end
     end
@@ -451,7 +458,7 @@ local function OnMessage(sender, msg)
   if name then
     name = CleanName(name)
     if name and Allowed(name) then
-      Ensure(assign, name)[tonumber(class) or 0] = tonumber(value) or 0
+      Ensure(assign, name)[tonumber(class) or 0] = Blessing(value)
     end
   end
 
@@ -466,7 +473,7 @@ local function OnMessage(sender, msg)
       local paladin = CleanName(UnwireName(pname))
       if paladin and Allowed(paladin) then
         local players = Ensure(Ensure(normal, paladin), tonumber(c) or 0)
-        b = tonumber(b) or 0
+        b = Blessing(b)
         players[UnwireName(tname)] = b > 0 and b or nil
       end
     end
@@ -477,7 +484,7 @@ local function OnMessage(sender, msg)
     name = CleanName(name)
     if name and Allowed(name) then
       local list = Ensure(assign, name)
-      for c = 1, #CLASSES do list[c] = tonumber(value) or 0 end
+      for c = 1, #CLASSES do list[c] = Blessing(value) end
     end
   end
 
@@ -683,7 +690,6 @@ local function Problem(member)
   end
 end
 
--- The blessing I give this player, and whether it's their own (not the class')
 local function IsTank(unit)
   if GetPartyAssignment then
     local ok, mainTank = pcall(GetPartyAssignment, "MAINTANK", unit)
@@ -696,27 +702,12 @@ local function IsTank(unit)
   return false
 end
 
--- A tank's blessing instead of Salvation: the first I have that no other
--- paladin already gives that class
-local function TankBlessing(class)
-  local given = {}
-  for paladin, list in pairs(assign) do
-    if paladin ~= me and pallys[paladin] and list[class] then given[list[class]] = true end
-  end
-  for _, b in ipairs(TANK_BLESSINGS) do
-    if spells.blessing[b] and spells.blessing[b].known and not given[b] then return b end
-  end
-  return 0
-end
-
+-- The blessing I give this player, and whether it's their own (not the class')
 local function MyBlessing(member)
   local own = normal[me] and normal[me][member.class] and normal[me][member.class][member.name]
   if own and own > 0 then return own, true end
   local list = assign[me]
-  local blessing = list and list[member.class] or 0
-  member.tank = IsTank(member.unit)
-  if blessing == 4 and member.tank then return TankBlessing(member.class), true end
-  return blessing, false
+  return list and list[member.class] or 0, false
 end
 
 local function HasAura(unit, name)
@@ -889,14 +880,6 @@ local function BuildTasks()
     -- it reaches the whole class
     task.gspell, task.gicon, task.gtarget = nil, nil, nil
     local greater = spells.greater[task.blessing]
-    -- (no Greater Salvation with a tank in the class: it reaches them too)
-    local tankInClass = false
-    if task.blessing == 4 then
-      for _, member in ipairs(roster) do
-        if member.class == task.class and member.tank then tankInClass = true end
-      end
-    end
-    task.tankInClass = tankInClass
     -- (one of the class dead or far: no Greater yet, it would miss them and
     -- cost a Symbol of Kings again later; offline ones aren't waited for)
     task.waiting = 0
@@ -906,7 +889,7 @@ local function BuildTasks()
     -- (only one needs it: the normal one lasts as long and costs nothing)
     task.single = db.saveSymbols and (task.missing == 1 or #task.members == 1)
     if not db.waitAll then task.waiting = 0 end
-    if not task.own and not tankInClass and task.waiting == 0 and not task.single
+    if not task.own and task.waiting == 0 and not task.single
       and greater and greater.known and greater.name and symbols > 0 then
       task.gspell, task.gicon = greater.name, greater.icon
       if task.next and task.next.problem ~= "far" then
@@ -1199,9 +1182,7 @@ local function ClassButton(class)
       GameTooltip:AddLine("Left click: whoever needs it", 0.7, 0.7, 0.7)
       GameTooltip:AddLine("Right click: whoever has least time left", 0.7, 0.7, 0.7)
       local greater = spells.greater[task.blessing]
-      if task.tankInClass then
-        GameTooltip:AddLine("A tank is of this class: no Greater Salvation (the tank gets another blessing)", 1, 0.6, 0.2, true)
-      elseif task.waiting > 0 and greater and greater.known and (BTL.symbols or 0) > 0 then
+      if task.waiting > 0 and greater and greater.known and (BTL.symbols or 0) > 0 then
         GameTooltip:AddLine("Greater waits: "..task.waiting.." of this class dead or far", 1, 0.6, 0.2, true)
       elseif greater and greater.known and (BTL.symbols or 0) == 0 then
         GameTooltip:AddLine("No Symbol of Kings: normal blessings only", 1, 0.3, 0.25)
@@ -2260,6 +2241,17 @@ events:SetScript("OnEvent", function (self, event, ...)
     db.auraAssign = db.auraAssign or {}
     db.normal = db.normal or {}
     assign, auraAssign, normal = db.assign, db.auraAssign, db.normal
+    -- (saved by 0.1.0: Salvation and Light)
+    for _, list in pairs(assign) do
+      for class, b in pairs(list) do list[class] = Blessing(b) end
+    end
+    for _, classes in pairs(normal) do
+      for _, players in pairs(classes) do
+        for player, b in pairs(players) do
+          if Blessing(b) == 0 then players[player] = nil end
+        end
+      end
+    end
     return
   end
 
