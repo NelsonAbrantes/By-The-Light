@@ -1,0 +1,6 @@
+<Bindings>
+  <Binding name="CLICK ByTheLightAuto:LeftButton" header="BYTHELIGHT" category="ADDONS"/>
+  <Binding name="BYTHELIGHT_WINDOW" category="ADDONS">
+    if ByTheLight then ByTheLight.ToggleWindow() end
+  </Binding>
+</Bindings>
