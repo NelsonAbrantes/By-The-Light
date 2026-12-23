@@ -4,9 +4,9 @@
 -- of the group in PallyPower's own addon messages ("PLPWR"): paladins using
 -- either addon see and change each other's assignments.
 --
--- The buttons cast through the game's secure buttons. Their target can only
--- change out of combat: in combat they keep the last one (blessings last an
--- hour, they are given before the fight).
+-- The buttons cast through the game's secure buttons. Addons can only give
+-- them a target out of combat: for the fight they get a queue of players, and
+-- every click goes on to the next one (STEP).
 
 local ADDON = ...
 
@@ -29,10 +29,13 @@ local DEFAULTS = {
   showRF = false,
   showSeal = false,
   showClasses = false, -- all class buttons, not only those that still need my blessing
+  hideSolo = false,  -- no blessing buttons while alone
+  hideParty = false, -- the same in a party (a raid always has them)
   -- The bar's look
   idleOpacity = 40,  -- nothing to do
   soonOpacity = 60,  -- a class whose blessing is only running out
   edge = 3,          -- the class colour round its button
+  classMark = "color", -- and on it: "color" (nothing more), "icon", "name", "medal", "half", "flip", "ribbon"
   urgentLight = true,
   classDir = "right",          -- which way the class buttons go: right, left, up, down
   windowLayout = "horizontal", -- the window: a row for each paladin; "vertical": a column
@@ -45,6 +48,7 @@ local DEFAULTS = {
   readyTime = 10,  -- the same, for a while after a ready check
   saveSymbols = true, -- one player alone gets the normal blessing
   waitAll = true,     -- no Greater while someone of the class is dead or far
+  readyShow = "banner", -- on a ready check, who still lacks my blessings: "banner", "chat", "both", "off"
   -- Reminders on the screen
   remindRF = "auto",  -- Righteous Fury: "auto" (when I tank), "always", "off"
   remindOath = true,  -- Oath of Light (a Holy talent)
@@ -87,6 +91,7 @@ local GREATER_IDS = {
   25899, -- 6 Greater Blessing of Sanctuary
 }
 local SYMBOL_OF_KINGS = 21177
+local BLESSING_TIME = 60 * 60
 
 local AURA_IDS = {
   465,   -- 1 Devotion Aura
@@ -111,17 +116,34 @@ local SEAL_IDS = {
   20375,   -- Seal of Command
   1311656, -- Seal of Fury (Forever's tank seal)
 }
--- Auto-assign: the blessings each class wants, best first
+-- Auto-assign: the blessings each class wants, best first (Might is melee
+-- attack power only, so nothing for hunters; read in the game: Might 133,
+-- Wisdom 40 mana every 5 seconds, Kings 10% stats, and no Sanctuary)
 local PRIORITY = {
-  WARRIOR = { 3, 2, 6 }, -- Kings, Might, Sanctuary
-  ROGUE   = { 3, 2 },    -- Kings, Might
+  WARRIOR = { 2, 3 },    -- Might, Kings
+  ROGUE   = { 2, 3 },    -- Might, Kings
   PRIEST  = { 1, 3 },    -- Wisdom, Kings
   DRUID   = { 3, 1, 2 },
   PALADIN = { 1, 3, 2 },
   HUNTER  = { 3, 1 },
   MAGE    = { 1, 3 },
-  WARLOCK = { 1, 3 },
+  WARLOCK = { 3, 1 },
   SHAMAN  = { 1, 3, 2 },
+}
+-- The same for a role, where it changes what they want
+local ROLE_PRIORITY = {
+  TANK = {
+    WARRIOR = { 3, 2 },
+    DRUID   = { 3, 2 },
+    PALADIN = { 3, 1, 2 },
+  },
+  HEALER = {
+    DRUID   = { 1, 3 },
+  },
+  DAMAGER = {
+    PALADIN = { 2, 3, 1 },
+    SHAMAN  = { 3, 1, 2 },
+  },
 }
 local AURA_PRIORITY = { 1, 2, 3, 7, 4, 5, 6 }
 
@@ -143,6 +165,14 @@ end
 local function ClassColor(class)
   local c = (RAID_CLASS_COLORS or {})[CLASSES[class] or ""]
   return c and c.r or 1, c and c.g or 1, c and c.b or 1
+end
+
+-- The same, stronger (full brightness, a little less grey): round the buttons
+local function StrongClassColor(class)
+  local r, g, b = ClassColor(class)
+  local top = math.max(r, g, b, 0.01)
+  local function Strong(v) return math.max(0, 1 - (1 - v / top) * 1.25) end
+  return Strong(r), Strong(g), Strong(b)
 end
 
 local function SetClassIcon(texture, class)
@@ -180,6 +210,11 @@ local holyShield = {}
 
 local roster = {}  -- { unit, name, class }
 local expires = {} -- [player.."|"..spell] = time it runs out (0: missing)
+
+local instead = {} -- [player] = the blessing they get, as another paladin gave them mine already
+local insteadOf = {} -- [player] = the blessing of mine it was instead of
+local chosen = {}  -- [class] = true: I picked its blessing by hand, so no other one instead
+local clicked      -- the last cast asked of a button: { unit, spell }
 
 local holder, autoButton, rfButton, sealButton
 local classRow -- the class buttons, over the bar
@@ -279,6 +314,8 @@ local function UnwireName(name) return (name:gsub("_", " ")) end
 -- The group
 
 local function UpdateRoster()
+  local before = {}
+  for _, member in ipairs(roster) do before[member.name] = true end
   wipe(roster)
   wipe(leaders)
   local function Add(unit)
@@ -308,7 +345,11 @@ local function UpdateRoster()
 
   -- Paladins who left the group are forgotten (their saved assignments stay)
   local inGroup = {}
-  for _, member in ipairs(roster) do inGroup[member.name] = true end
+  for _, member in ipairs(roster) do
+    inGroup[member.name] = true
+    -- (someone new may come blessed already: what I picked was for the others)
+    if not before[member.name] then wipe(chosen) end
+  end
   for name in pairs(pallys) do
     if name ~= me and not inGroup[name] then pallys[name] = nil end
   end
@@ -522,6 +563,7 @@ end
 
 local function SetAssign(paladin, class, blessing)
   Ensure(assign, paladin)[class] = blessing
+  if paladin == me then chosen[class] = blessing > 0 or nil end
   Send("ASSIGN "..paladin.." "..class.." "..blessing)
   Dirty()
 end
@@ -543,21 +585,67 @@ local function GroupPaladins()
   return list
 end
 
+local function IsTank(unit)
+  if GetPartyAssignment then
+    local ok, mainTank = pcall(GetPartyAssignment, "MAINTANK", unit)
+    if ok and Readable(mainTank) and mainTank then return true end
+  end
+  if UnitGroupRolesAssigned then
+    local ok, role = pcall(UnitGroupRolesAssigned, unit)
+    if ok and Readable(role) and role == "TANK" then return true end
+  end
+  return false
+end
+
+-- "TANK", "HEALER", "DAMAGER", or nil when the game doesn't say
+local function Role(member)
+  if IsTank(member.unit) then return "TANK" end
+  if UnitGroupRolesAssigned then
+    local ok, role = pcall(UnitGroupRolesAssigned, member.unit)
+    if ok and Readable(role) and role ~= "NONE" then return role end
+  end
+  if member.name == me and holyShield.known then return "TANK" end
+end
+
+-- The blessings a class wants, best first, with this role
+local function Wanted(class, role)
+  local name = CLASSES[class]
+  return role and ROLE_PRIORITY[role] and ROLE_PRIORITY[role][name] or PRIORITY[name]
+end
+
+-- The role that everyone of a class in the group has; nil: mixed or not known
+local function ClassRole(class)
+  local all
+  for _, member in ipairs(roster) do
+    if member.class == class then
+      local role = Role(member)
+      if not role or (all and all ~= role) then return nil end
+      all = role
+    end
+  end
+  return all
+end
+
 local function AutoAssign()
+  wipe(chosen)
   local list = GroupPaladins()
   local plan = {}
   for _, paladin in ipairs(list) do plan[paladin] = {} end
 
   for class = 1, #CLASSES do
-    local free = {}
-    for _, paladin in ipairs(list) do free[paladin] = true end
-    for _, blessing in ipairs(PRIORITY[CLASSES[class]]) do
+    -- (those I can't change keep theirs: the rest is shared by the others)
+    local free, taken = {}, {}
+    for _, paladin in ipairs(list) do
+      if CanEdit(paladin) then free[paladin] = true
+      else taken[assign[paladin] and assign[paladin][class] or 0] = true end
+    end
+    for _, blessing in ipairs(Wanted(class, ClassRole(class))) do
       -- the paladin with the fewest blessings who has this one: the others
       -- are kept for the blessings only they have
       local best, bestCount
       for _, paladin in ipairs(list) do
         local info = pallys[paladin]
-        if free[paladin] and info.blessings[blessing] then
+        if free[paladin] and not taken[blessing] and info.blessings[blessing] then
           local count = 0
           for _ in pairs(info.blessings) do count = count + 1 end
           if not best or count < bestCount then best, bestCount = paladin, count end
@@ -680,41 +768,60 @@ local function Flag(func, unit)
   if ok and Readable(value) then return value end
 end
 
+-- Is this player too far for a blessing? (Forever hides UnitInRange, even out
+-- of a fight; the range of a spell can be read)
+local function IsFar(unit)
+  for _, entry in ipairs(spells.blessing) do
+    if entry.known and entry.name then
+      local ok, inRange = pcall(C_Spell.IsSpellInRange, entry.name, unit)
+      if ok and Readable(inRange) then return inRange == false end
+      break
+    end
+  end
+  return Flag(UnitIsVisible, unit) == false
+end
+
 -- nil: can be buffed; otherwise why not
 local function Problem(member)
   if Flag(UnitIsConnected, member.unit) == false then return "offline" end
   if Flag(UnitIsDeadOrGhost, member.unit) then return "dead" end
-  if member.unit ~= "player" then
-    local ok, inRange, checked = pcall(UnitInRange, member.unit)
-    if ok and Readable(inRange) and Readable(checked) and checked and not inRange then return "far" end
-  end
-end
-
-local function IsTank(unit)
-  if GetPartyAssignment then
-    local ok, mainTank = pcall(GetPartyAssignment, "MAINTANK", unit)
-    if ok and Readable(mainTank) and mainTank then return true end
-  end
-  if UnitGroupRolesAssigned then
-    local ok, role = pcall(UnitGroupRolesAssigned, unit)
-    if ok and Readable(role) and role == "TANK" then return true end
-  end
-  return false
+  if member.unit ~= "player" and IsFar(member.unit) then return "far" end
 end
 
 -- The blessing I give this player, and whether it's their own (not the class')
-local function MyBlessing(member)
+local function Assigned(member)
   local own = normal[me] and normal[me][member.class] and normal[me][member.class][member.name]
   if own and own > 0 then return own, true end
   local list = assign[me]
   return list and list[member.class] or 0, false
 end
 
+-- The same, or another one for who has it already from another paladin
+local function MyBlessing(member)
+  local blessing, own = Assigned(member)
+  if not own and blessing > 0 and instead[member.name] then return instead[member.name], true, blessing end
+  return blessing, own
+end
+
+-- In a fight (and some dungeons) the game hides the buffs: it answers "none",
+-- which then means "can't tell"
+local function AurasHidden()
+  if C_Secrets and C_Secrets.ShouldAurasBeSecret then
+    local ok, hidden = pcall(C_Secrets.ShouldAurasBeSecret)
+    if ok and Readable(hidden) then return hidden end
+  end
+  return InCombatLockdown()
+end
+
+-- true and the buff; false: not on; nil: can't tell
 local function HasAura(unit, name)
   if not (name and C_UnitAuras and C_UnitAuras.GetAuraDataBySpellName) then return end
   local ok, data = pcall(C_UnitAuras.GetAuraDataBySpellName, unit, name, "HELPFUL")
   if not ok then return end
-  if data == nil then return false end
+  if data == nil then
+    if AurasHidden() then return end
+    return false
+  end
   if not Readable(data) then return end
   return true, data
 end
@@ -729,17 +836,88 @@ local function Expiry(unit, name, previous)
   return (previous and previous > 0) and previous or GetTime() + 3600
 end
 
+-- Does this player have this blessing from another paladin? nil: can't tell
+local function FromOther(unit, blessing)
+  for _, entry in ipairs({ spells.blessing[blessing], spells.greater[blessing] }) do
+    if entry.name then
+      local found, data = HasAura(unit, entry.name)
+      if found == nil then return nil end
+      if found then
+        local ok, source = pcall(function () return data.sourceUnit end)
+        if ok and Readable(source) then
+          local same = UnitIsUnit(source, "player")
+          if Readable(same) then return not same end
+        end
+        local got, mine = pcall(C_UnitAuras.GetAuraDataBySpellName, unit, entry.name, "HELPFUL|PLAYER")
+        if not got or (mine == nil and AurasHidden()) then return nil end
+        return mine == nil
+      end
+    end
+  end
+  return false
+end
+
+-- Another paladin gave them mine: the next best one that nobody gave them
+local function ScanInstead(member)
+  local blessing, own = Assigned(member)
+  if own or blessing == 0 or chosen[member.class] then instead[member.name] = nil return end
+  -- (mine changed since: the old answer is no longer true, hidden buffs or not)
+  if insteadOf[member.name] ~= blessing then
+    instead[member.name], insteadOf[member.name] = nil, blessing
+  end
+  local taken = FromOther(member.unit, blessing)
+  if taken == nil then return end -- (hidden: what we knew stays)
+  local other
+  if taken then
+    for _, b in ipairs(Wanted(member.class, Role(member))) do
+      if b ~= blessing and spells.blessing[b].known and FromOther(member.unit, b) == false then other = b break end
+    end
+  end
+  instead[member.name] = other
+end
+
 -- The normal and the Greater one count the same (kept under the normal name)
 local function ScanMember(member)
+  ScanInstead(member)
   local blessing = MyBlessing(member)
   local entry = blessing > 0 and spells.blessing[blessing]
   if not (entry and entry.name) then return end
   local key = member.name.."|"..entry.name
+  -- (the dead lose it: known even while the game hides the buffs)
+  if Flag(UnitIsDeadOrGhost, member.unit) then expires[key] = 0 return end
   local normalTime = Expiry(member.unit, entry.name, expires[key])
   local greater = spells.greater[blessing]
   local greaterTime = greater and greater.name and Expiry(member.unit, greater.name, expires[key])
   if normalTime == nil and greaterTime == nil then return end -- (hidden, in combat: what we knew stays)
   expires[key] = math.max(normalTime or 0, greaterTime or 0)
+end
+
+-- A blessing of mine was cast: on from now, even if the game hides the buffs
+local function BlessingCast(id, target)
+  local info = SpellInfo(id)
+  local name = info and info.name
+  if not Readable(name) then return end
+  for i, entry in ipairs(spells.blessing) do
+    local greater = spells.greater[i] and spells.greater[i].name == name
+    if greater or entry.name == name then
+      local member
+      for _, m in ipairs(roster) do
+        if target then
+          if m.name == target then member = m end
+        elseif clicked and clicked.spell == name and m.unit == clicked.unit then
+          member = m
+        end
+      end
+      if not member then return end
+      for _, m in ipairs(roster) do
+        if m == member or (greater and m.class == member.class and not Problem(m)) then
+          expires[m.name.."|"..entry.name] = GetTime() + BLESSING_TIME
+        end
+      end
+      Dirty()
+      return
+    end
+  end
 end
 
 local function Symbols()
@@ -771,7 +949,10 @@ local function ScanOwn()
     if member.unit ~= "player" and Flag(UnitIsVisible, member.unit) == false then return nil end
     local ok, data = pcall(C_UnitAuras.GetAuraDataBySpellName, member.unit, oath.name, "HELPFUL|PLAYER")
     if not ok then return nil end
-    if data == nil then return 0 end
+    if data == nil then
+      if AurasHidden() then return nil end
+      return 0
+    end
     if not Readable(data) then return nil end
     local got, time = pcall(function () return data.expirationTime end)
     if got and Readable(time) then return time > 0 and time or math.huge end
@@ -835,14 +1016,14 @@ local function BuildTasks()
   local refreshAt = RefreshAt()
   BTL.symbols = symbols
   for _, member in ipairs(roster) do
-    local blessing, own = MyBlessing(member)
+    local blessing, own, taken = MyBlessing(member)
     local entry = blessing > 0 and spells.blessing[blessing]
     if entry and entry.known and entry.name then
-      local key = own and ("own|"..member.name) or member.class
+      local key = taken and ("instead|"..member.class.."|"..blessing) or own and ("own|"..member.name) or member.class
       local task = tasks[key]
       if not task then
         task = { class = member.class, blessing = blessing, spell = entry.name, icon = entry.icon,
-          own = own, members = {} }
+          own = own, members = {}, key = key, taken = taken and spells.blessing[taken].name }
         tasks[key] = task
       end
       task.members[#task.members + 1] = member
@@ -906,9 +1087,12 @@ end
 local function SortedTasks()
   local list = {}
   for _, task in pairs(tasks) do
-    if not task.own then list[#list + 1] = task end
+    if not task.own or task.taken then list[#list + 1] = task end
   end
-  table.sort(list, function (a, b) return a.class < b.class end)
+  table.sort(list, function (a, b)
+    if a.class ~= b.class then return a.class < b.class end
+    return tostring(a.key) < tostring(b.key)
+  end)
   return list
 end
 
@@ -958,24 +1142,46 @@ local function Need(button, on, red)
   end
 end
 
--- A soft light around the icon, breathing: something to look at
--- (a thin edge in that colour, with two trails of light going round it)
-local TRAILS, TRAIL_DOTS, DOT, LAP = 2, 9, 4, 2.2 -- LAP: seconds for one turn
+-- A soft light around the icon: something to look at
+-- (a thin edge in that colour, with two comets of light going round it: round
+-- soft dots, close enough together to be seen as one, smaller towards the tail)
+local GLOW_DOT = "Interface\\AddOns\\ByTheLight\\Glow"
+local TRAILS, TRAIL_DOTS, LAP = 2, 18, 2.2 -- LAP: seconds for one turn
+local TAIL = 0.3 -- how much of the turn a tail covers
 local function MoveTrails(glow, elapsed)
   glow.since = (glow.since or 0) + elapsed
-  if glow.since < 0.03 then return end -- (about 30 times a second is smooth enough)
+  if glow.since < 0.016 then return end -- (60 times a second at most)
   glow.turn = ((glow.turn or 0) + glow.since / (glow.lap or LAP)) % 1
   glow.since = 0
   local w, h = glow:GetSize()
-  local around = 2 * (w + h)
+  if w ~= glow.w or h ~= glow.h then
+    -- (as big as the icon asks for)
+    glow.w, glow.h = w, h
+    local size = math.max(8, math.min(w, h) * 0.24)
+    for _, dot in ipairs(glow.dots) do dot:SetSize(size * dot.scale, size * dot.scale) end
+  end
+  -- (round the corners, not sharp at them)
+  local radius = math.min(w, h) * 0.14
+  local sw, sh, arc = w - 2 * radius, h - 2 * radius, radius * math.pi / 2
+  local side1, side2 = sw + arc, sh + arc
+  local around = 2 * (side1 + side2)
   for i = 1, glow.moving or #glow.dots do
     local dot = glow.dots[i]
     local s = ((glow.turn + dot.offset) % 1) * around
+    -- (the second half of the turn is the first one, seen from the other corner)
+    local back = s >= side1 + side2
+    if back then s = s - side1 - side2 end
     local x, y
-    if s < w then x, y = s, 0
-    elseif s < w + h then x, y = w, s - w
-    elseif s < 2 * w + h then x, y = w - (s - w - h), h
-    else x, y = 0, h - (s - 2 * w - h) end
+    if s < sw then x, y = radius + s, 0
+    elseif s < side1 then
+      local angle = (s - sw) / radius
+      x, y = w - radius + radius * math.sin(angle), radius - radius * math.cos(angle)
+    elseif s < side1 + sh then x, y = w, radius + s - side1
+    else
+      local angle = (s - side1 - sh) / radius
+      x, y = w - radius + radius * math.cos(angle), h - radius + radius * math.sin(angle)
+    end
+    if back then x, y = w - x, h - y end
     dot:SetPoint("CENTER", glow, "TOPLEFT", x, -y)
   end
 end
@@ -1004,10 +1210,15 @@ local function Glow(button, r, g, b, plain, lap)
     for trail = 1, TRAILS do
       for i = 1, TRAIL_DOTS do
         local dot = glow:CreateTexture(nil, "OVERLAY", nil, 2)
-        dot:SetSize(DOT, DOT)
-        -- (the head bright, the tail fading)
-        dot.offset = (trail - 1) / TRAILS - (i - 1) * 0.02
-        dot.alpha = 1 - (i - 1) / TRAIL_DOTS
+        dot:SetTexture(GLOW_DOT)
+        -- (between two pixels too, or it would shake as it goes)
+        if dot.SetSnapToPixelGrid then dot:SetSnapToPixelGrid(false) end
+        if dot.SetTexelSnappingBias then dot:SetTexelSnappingBias(0) end
+        -- (the head big and bright, the tail thin and fading)
+        local tail = (i - 1) / TRAIL_DOTS
+        dot.offset = (trail - 1) / TRAILS - tail * TAIL
+        dot.scale = 1 - 0.6 * tail
+        dot.alpha = (1 - tail) ^ 1.5
         glow.dots[#glow.dots + 1] = dot
       end
     end
@@ -1016,12 +1227,14 @@ local function Glow(button, r, g, b, plain, lap)
   end
   if r then
     button.glow.lap = lap
-    local light = plain and 0 or 0.45
+    local light = plain and 0 or 0.25
     for _, t in ipairs(button.glow.edges) do t:SetColorTexture(r, g, b, plain and 0 or 0.85) end
     button.glow.moving = plain and TRAIL_DOTS or #button.glow.dots
     for i, dot in ipairs(button.glow.dots) do
       dot:SetShown(i <= button.glow.moving)
-      dot:SetColorTexture(math.min(1, r + light), math.min(1, g + light), math.min(1, b + light), dot.alpha)
+      -- (the head nearly white, the tail in the colour)
+      local white = light + (1 - light) * 0.6 * math.max(0, 1 - ((i - 1) % TRAIL_DOTS) / 4)
+      dot:SetVertexColor(r + (1 - r) * white, g + (1 - g) * white, b + (1 - b) * white, dot.alpha)
     end
     -- (seen in full even on a half seen button)
     button.glow:SetIgnoreParentAlpha(plain or false)
@@ -1046,12 +1259,100 @@ local function Movable(button)
   end)
 end
 
+-- Runs inside the game's secure code, so it works in a fight too: each click
+-- takes the next player of the button's queue, passing over the dead. (On the
+-- way down only: the cast comes with the press or the release, and both have
+-- to find the same player.)
+local STEP = [[
+  if not down or IsShiftKeyDown() then return end
+  local side
+  if button == "LeftButton" and self:GetAttribute("btl-left") then side = "1"
+  elseif button == "RightButton" and self:GetAttribute("btl-right") then side = "2"
+  else return end
+  local count = self:GetAttribute("btl-count") or 0
+  local i = self:GetAttribute("btl-index") or 0
+  for step = 1, count do
+    i = i % count + 1
+    local unit = self:GetAttribute("btl-unit" .. i)
+    if unit and SecureCmdOptionParse("[@" .. unit .. ",help,nodead]") then
+      self:SetAttribute("btl-index", i)
+      self:SetAttribute("spell" .. side, self:GetAttribute("btl-spell" .. i))
+      self:SetAttribute("unit" .. side, unit)
+      return
+    end
+  end
+]]
+
 local function SecureButton(name, parent, size)
   local button = CreateFrame("Button", name, parent, "SecureActionButtonTemplate")
   button:RegisterForClicks("AnyUp", "AnyDown")
   Style(button, size)
   Movable(button)
+  SecureHandlerWrapScript(button, "OnClick", button, STEP)
+  -- (what was asked for, and the next one shown at once)
+  button:HookScript("PostClick", function (self, mouse, down)
+    local side = mouse == "LeftButton" and "1" or mouse == "RightButton" and "2"
+    if not (down and side) then return end
+    local unit, spell = self:GetAttribute("unit"..side), self:GetAttribute("spell"..side)
+    if unit and spell then clicked = { unit = unit, spell = spell } end
+    Dirty()
+  end)
   return button
+end
+
+-- (only what changed: this runs once a second)
+local function SetAttr(button, key, value)
+  if button:GetAttribute(key) ~= value then button:SetAttribute(key, value) end
+end
+
+-- left, right: which mouse buttons go through the queue
+local function SetQueue(button, list, left, right)
+  button.queue = list
+  for i, entry in ipairs(list) do
+    SetAttr(button, "btl-spell"..i, entry.spell)
+    SetAttr(button, "btl-unit"..i, entry.member.unit)
+  end
+  SetAttr(button, "btl-count", #list)
+  SetAttr(button, "btl-index", 0)
+  SetAttr(button, "btl-left", left)
+  SetAttr(button, "btl-right", right)
+end
+
+-- Who the next click is for (the same choice as STEP's)
+local function NextEntry(button)
+  local list = button.queue
+  if not list then return end
+  local i = button:GetAttribute("btl-index") or 0
+  for _ = 1, #list do
+    i = i % #list + 1
+    if list[i].member.problem ~= "dead" then return list[i] end
+  end
+end
+
+-- A task's players who need it, for the queue. For a fight (it can't change
+-- during it) the far and the dead too, after the others: they may come back
+local function AddNeeding(queue, task, fighting)
+  local refreshAt, far = RefreshAt(), false
+  for _, member in ipairs(task.members) do
+    local problem = member.problem
+    if member.left < refreshAt and problem ~= "offline" then
+      if not problem or fighting then
+        queue[#queue + 1] = { member = member, spell = task.spell, icon = task.icon,
+          left = member.left, late = problem ~= nil, order = #queue }
+      elseif problem == "far" then
+        far = true
+      end
+    end
+  end
+  return far
+end
+
+local function SortQueue(queue)
+  table.sort(queue, function (a, b)
+    if a.late ~= b.late then return b.late end
+    if a.left ~= b.left then return a.left < b.left end
+    return a.order < b.order
+  end)
 end
 
 local function Tooltip(owner, build)
@@ -1118,7 +1419,8 @@ local function ShowFlyout(classButton)
   for i, member in ipairs(task.members) do
     local button = FlyoutButton(i)
     button.member, button.spell = member, task.spell
-    button:SetAttribute("type", "spell")
+    -- (far: no cast)
+    button:SetAttribute("type", member.problem ~= "far" and "spell" or nil)
     button:SetAttribute("spell", task.spell)
     button:SetAttribute("unit", member.unit)
     button.icon:SetTexture(task.icon)
@@ -1139,6 +1441,26 @@ local function ShowFlyout(classButton)
   flyout:Show()
 end
 
+-- The players' list, kept up to date while open (just blessed one: shown at
+-- once). In a fight only what it shows changes: its buttons can't
+local function UpdateFlyout()
+  if not (flyout and flyout:IsShown() and flyout.owner) then return end
+  local owner = flyout.owner
+  if not InCombatLockdown() then
+    if owner:IsShown() and owner.task then ShowFlyout(owner) else HideFlyout() end
+    return
+  end
+  for _, button in ipairs(flyoutButtons) do
+    if button:IsShown() and button.member then
+      local member = button.member
+      local left = TimeLeft(member, button.spell)
+      local out = member.problem == "dead" or member.problem == "offline"
+      button.text:SetText(left > 0 and FormatTime(left) or "")
+      Need(button, not out and left < RefreshAt(), left <= 0)
+    end
+  end
+end
+
 -- The class colour round a button, as thick as the options say
 local function ClassEdge(button)
   local pad = db.edge + 1
@@ -1153,16 +1475,235 @@ local function ClassEdge(button)
   end
 end
 
-local function ClassButton(class)
-  local button = classButtons[class]
+-- The class on its button too, for who'd rather not tell it by the colour
+-- (the options: its icon in a corner, its name over the top, a medal on the
+-- edge, half the button, a card that turns, or a ribbon at the bottom)
+local ROUND = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
+local SHORT = { "WAR", "ROG", "PRI", "DRU", "PAL", "HUN", "MAG", "LOCK", "SHA" }
+local FLIP_EVERY, FLIP_TIME = 4, 0.3 -- (a turn: seconds between two, and how long it takes)
+
+-- (a texture of the button, in a round shape when the game can)
+local function Round(button, layer, sub)
+  local t = button:CreateTexture(nil, "OVERLAY", nil, sub)
+  if button.CreateMaskTexture and t.AddMaskTexture then
+    local mask = button:CreateMaskTexture()
+    mask:SetTexture(ROUND, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    mask:SetAllPoints(t)
+    t:AddMaskTexture(mask)
+  end
+  return t
+end
+
+-- The card: one frame turns all of them, and only while one is shown
+local flipper = CreateFrame("Frame")
+flipper:Hide()
+flipper.buttons = {}
+flipper:SetScript("OnUpdate", function (self, elapsed)
+  self.since = (self.since or 0) + elapsed
+  if self.since < 0.03 then return end
+  self.since = 0
+  local any = false
+  for button in pairs(self.buttons) do
+    if button:IsVisible() and db.classMark == "flip" then
+      any = true
+      -- (each a little after the one before, not all at once)
+      local t = (GetTime() + (button.class or 0) * 0.3) % (2 * FLIP_EVERY)
+      local back = t >= FLIP_EVERY -- (the class side)
+      local into = t % FLIP_EVERY
+      -- (how wide the face is: 1 flat, 0 edge on, half way through a turn)
+      local open = into < FLIP_TIME and math.abs(1 - 2 * into / FLIP_TIME) or 1
+      if into < FLIP_TIME / 2 then back = not back end
+      local face = button.markFace
+      if back or open < 1 then
+        local w, h = button:GetSize()
+        local inset = w / 2 * (1 - open)
+        face:ClearAllPoints()
+        face:SetPoint("TOPLEFT", inset, 0)
+        face:SetPoint("BOTTOMRIGHT", -inset, 0)
+        if back then
+          SetClassIcon(face, button.class)
+          face:SetDesaturated(false)
+        else
+          face:SetTexture(button.icon:GetTexture())
+          face:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+          face:SetDesaturated(button.icon:IsDesaturated())
+        end
+        face:Show()
+        button.markCover:Show()
+      else
+        face:Hide()
+        button.markCover:Hide()
+      end
+    end
+  end
+  if not any then self:Hide() end
+end)
+
+-- The medal's size and how high its middle is over the button's top
+local function MedalSize(w, pad)
+  local width = math.floor(w + 0.5)
+  local size = math.floor(width * 0.66 + 0.5)
+  -- (same odd or even as the button, so it sits right in the middle)
+  if (width - size) % 2 == 1 then size = size + 1 end
+  -- (mostly above the button: only its bottom quarter covers it)
+  return size, math.floor(size / 4 + 0.5) + pad
+end
+
+local function RibbonHeight(w)
+  return math.max(9, math.floor(w * 0.28 + 0.5))
+end
+
+-- How far a class button reaches past its top and its bottom: its edge,
+-- or the medal over it, or the ribbon under it
+local function MarkReach(w, pad)
+  local above, below = pad, pad
+  if db.classMark == "medal" then
+    local size, up = MedalSize(w, pad)
+    above = math.max(pad, up + (size + 6) / 2) -- (6: the outer black circle)
+  elseif db.classMark == "ribbon" then
+    below = pad + RibbonHeight(w)
+  end
+  return math.ceil(above), below
+end
+
+local function ClassMark(button)
+  local mark = db.classMark
+  local w = button:GetWidth()
+  local pad = db.edge + 1
+  -- (the count over everything)
+  button.text:SetDrawLayer("OVERLAY", 7)
+
+  if mark == "icon" and not button.markIcon then
+    button.markIcon = button:CreateTexture(nil, "OVERLAY", nil, 3)
+    button.markIcon:SetPoint("TOPLEFT", -1, 1)
+    SetClassIcon(button.markIcon, button.class)
+    button.markBack = button:CreateTexture(nil, "OVERLAY", nil, 2)
+    button.markBack:SetPoint("TOPLEFT", button.markIcon, "TOPLEFT", -1, 1)
+    button.markBack:SetPoint("BOTTOMRIGHT", button.markIcon, "BOTTOMRIGHT", 1, -1)
+    button.markBack:SetColorTexture(0, 0, 0, 1)
+  end
+  if button.markIcon then
+    local size = math.floor(w * 0.42 + 0.5)
+    button.markIcon:SetSize(size, size)
+    button.markIcon:SetShown(mark == "icon")
+    button.markBack:SetShown(mark == "icon")
+  end
+
+  if mark == "name" and not button.markName then
+    button.markName = button:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    button.markName:SetDrawLayer("OVERLAY", 6)
+    button.markName:SetPoint("TOP", 0, -1)
+    button.markName:SetWordWrap(false)
+    button.markName:SetFont((button.markName:GetFont()), 8, "OUTLINE")
+    AddText(button.markName)
+    button.markName:SetText((LOCALIZED_CLASS_NAMES_MALE or {})[CLASSES[button.class]] or CLASSES[button.class])
+    button.markName:SetTextColor(ClassColor(button.class))
+  end
+  if button.markName then
+    button.markName:SetWidth(w + 12)
+    button.markName:SetShown(mark == "name")
+  end
+
+  -- The medal: the class icon in a circle of its colour, on the top edge
+  -- (black outside, a thin ring in the class colour, a thin black line
+  -- inside it: the ring stands out from the icon and from what is behind)
+  if mark == "medal" and not button.medal then
+    button.medalOut = Round(button, "OVERLAY", 2)
+    button.medalOut:SetColorTexture(0, 0, 0, 1)
+    button.medalRing = Round(button, "OVERLAY", 3)
+    button.medalRing:SetColorTexture(StrongClassColor(button.class))
+    button.medalIn = Round(button, "OVERLAY", 4)
+    button.medalIn:SetColorTexture(0, 0, 0, 1)
+    button.medal = Round(button, "OVERLAY", 5)
+    SetClassIcon(button.medal, button.class)
+  end
+  if button.medal then
+    local size, up = MedalSize(w, pad)
+    -- (how much bigger than the icon each circle is: a 1 pixel black line,
+    -- a 1 pixel ring in the class colour, a 1 pixel black line)
+    local grow = { [button.medal] = 0, [button.medalIn] = 2, [button.medalRing] = 4, [button.medalOut] = 6 }
+    for t, more in pairs(grow) do
+      t:ClearAllPoints()
+      t:SetPoint("CENTER", button, "TOP", 0, up)
+      t:SetSize(size + more, size + more)
+      t:SetShown(mark == "medal")
+    end
+  end
+
+  -- Half: the class in the top left half, a gold line across
+  if mark == "half" and not button.halfIcon then
+    button.halfIcon = button:CreateTexture(nil, "OVERLAY", nil, 3)
+    button.halfIcon:SetAllPoints()
+    SetClassIcon(button.halfIcon, button.class)
+    button.halfLine = button:CreateTexture(nil, "OVERLAY", nil, 4)
+    button.halfLine:SetPoint("CENTER")
+    button.halfLine:SetColorTexture(1, 0.82, 0.25, 1)
+  end
+  if button.halfIcon then
+    local can = button.halfIcon.SetVertexOffset and button.halfLine.SetRotation
+    if can then
+      -- (the bottom right corner folded onto the bottom left one: a triangle)
+      button.halfIcon:SetVertexOffset(4, -w, 0)
+      button.halfLine:SetSize(w * 1.414, 2)
+      button.halfLine:SetRotation(math.pi / 4)
+    end
+    button.halfIcon:SetShown(mark == "half" and can and true or false)
+    button.halfLine:SetShown(mark == "half" and can and true or false)
+  end
+
+  -- The card: turns between the blessing and the class
+  if mark == "flip" and not button.markFace then
+    button.markCover = button:CreateTexture(nil, "OVERLAY", nil, 2)
+    button.markCover:SetAllPoints()
+    button.markCover:SetColorTexture(0, 0, 0, 1)
+    button.markFace = button:CreateTexture(nil, "OVERLAY", nil, 3)
+    button.markCover:Hide()
+    button.markFace:Hide()
+    flipper.buttons[button] = true
+  end
+  if button.markFace and mark ~= "flip" then
+    button.markCover:Hide()
+    button.markFace:Hide()
+  end
+  if mark == "flip" then flipper:Show() end
+
+  -- The ribbon: under the button, in the class colour, with its short name
+  -- (it hangs below the edge, so the blessing's icon stays clear)
+  if mark == "ribbon" and not button.ribbon then
+    button.ribbon = button:CreateTexture(nil, "OVERLAY", nil, 3)
+    button.ribbon:SetColorTexture(StrongClassColor(button.class))
+    button.ribbonText = button:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    button.ribbonText:SetDrawLayer("OVERLAY", 4)
+    button.ribbonText:SetFont((button.ribbonText:GetFont()), 8, "")
+    AddText(button.ribbonText)
+    button.ribbonText:SetText(SHORT[button.class] or "")
+    button.ribbonText:SetTextColor(0.08, 0.06, 0.03)
+    button.ribbonText:SetShadowOffset(0, 0)
+  end
+  if button.ribbon then
+    button.ribbon:ClearAllPoints()
+    button.ribbon:SetPoint("TOPLEFT", button, "BOTTOMLEFT", -pad, -pad)
+    button.ribbon:SetPoint("TOPRIGHT", button, "BOTTOMRIGHT", pad, -pad)
+    button.ribbon:SetHeight(RibbonHeight(w))
+    button.ribbonText:SetPoint("CENTER", button.ribbon, "CENTER", 0, 0)
+    button.ribbon:SetShown(mark == "ribbon")
+    button.ribbonText:SetShown(mark == "ribbon")
+  end
+  button.text:ClearAllPoints()
+  button.text:SetPoint("BOTTOMRIGHT", -1, 2)
+end
+
+-- (key: the class, or a second button for those of it who get another blessing)
+local function ClassButton(key, class)
+  local button = classButtons[key]
   if button then return button end
   button = SecureButton(nil, classRow, SIZE)
-  button.class = class
+  button.class, button.key = class, key
   button:SetAttribute("type", "spell")
   -- (the class: the edge in its colour)
   -- (thick, with a thin black line inside so it stands out from the icon)
   ClassEdge(button)
-  button.border:SetColorTexture(ClassColor(class))
+  button.border:SetColorTexture(StrongClassColor(class))
   button.inner = button:CreateTexture(nil, "BACKGROUND", nil, 1)
   button.inner:SetPoint("TOPLEFT", -1, 1)
   button.inner:SetPoint("BOTTOMRIGHT", 1, -1)
@@ -1174,6 +1715,7 @@ local function ClassButton(class)
     if className then GameTooltip:AddDoubleLine(task.gspell or task.spell, className, 1, 0.82, 0.25, ClassColor(self.class))
     else GameTooltip:AddLine(task.gspell or task.spell, 1, 0.82, 0.25) end
     for _, member in ipairs(task.members) do MemberLine(member, task.spell) end
+    if self.far then GameTooltip:AddLine("Too far to bless", 1, 0.6, 0.2) end
     GameTooltip:AddLine(" ")
     if task.gspell then
       GameTooltip:AddLine("Left click: Greater Blessing, the whole class ("..(BTL.symbols or 0).." Symbols of Kings)", 0.7, 0.7, 0.7)
@@ -1182,7 +1724,9 @@ local function ClassButton(class)
       GameTooltip:AddLine("Left click: whoever needs it", 0.7, 0.7, 0.7)
       GameTooltip:AddLine("Right click: whoever has least time left", 0.7, 0.7, 0.7)
       local greater = spells.greater[task.blessing]
-      if task.waiting > 0 and greater and greater.known and (BTL.symbols or 0) > 0 then
+      if task.taken then
+        GameTooltip:AddLine("Another paladin already gave "..task.taken, 0.5, 1, 0.5, true)
+      elseif task.waiting > 0 and greater and greater.known and (BTL.symbols or 0) > 0 then
         GameTooltip:AddLine("Greater waits: "..task.waiting.." of this class dead or far", 1, 0.6, 0.2, true)
       elseif greater and greater.known and (BTL.symbols or 0) == 0 then
         GameTooltip:AddLine("No Symbol of Kings: normal blessings only", 1, 0.3, 0.25)
@@ -1194,12 +1738,19 @@ local function ClassButton(class)
     if not db.locked then GameTooltip:AddLine("Shift + drag: move", 0.7, 0.7, 0.7) end
   end)
   button.OnHover = ShowFlyout
-  classButtons[class] = button
+  classButtons[key] = button
   return button
 end
 
--- The cast targets: only out of combat
-local function UpdateSecure()
+-- The blessing buttons can be kept for raids (the options)
+local function BlessingsHidden()
+  if IsInRaid() then return false end
+  if IsInGroup() then return db.hideParty end
+  return db.hideSolo
+end
+
+-- The cast targets: only out of combat (fighting: the last time before a fight)
+local function UpdateSecure(fighting)
   if InCombatLockdown() then return false end
   if holder.scale ~= db.scale then
     holder.scale = db.scale
@@ -1207,20 +1758,19 @@ local function UpdateSecure()
   end
   local list = SortedTasks()
 
-  -- The next one to buff, anywhere
-  local best
+  -- The next ones to buff, anywhere
+  local queue = {}
+  autoButton.far = false
   for _, task in pairs(tasks) do
-    local member = task.next
-    if member and (not best or (best.member.problem == "far" and member.problem ~= "far")
-      or ((best.member.problem == "far") == (member.problem == "far") and member.left < best.member.left)) then
+    if task.gspell and task.gtarget and task.missing > 0 then
       -- (a whole class missing it: the Greater one)
-      if task.gspell and task.gtarget then
-        best = { member = task.gtarget, spell = task.gspell, icon = task.gicon }
-      else
-        best = { member = member, spell = task.spell, icon = task.icon }
-      end
+      queue[#queue + 1] = { member = task.gtarget, spell = task.gspell, icon = task.gicon,
+        left = task.lowest or 0, late = false, order = #queue }
+    elseif AddNeeding(queue, task, fighting) then
+      autoButton.far = true
     end
   end
+  SortQueue(queue)
   -- (Righteous Fury and the Oath come before the blessings)
   for i = #reminders, 1, -1 do
     local entry = reminders[i].entry
@@ -1229,17 +1779,13 @@ local function UpdateSecure()
     else
       for _, m in ipairs(roster) do if m.name == me then member = m end end
     end
-    if member then best = { member = member, spell = entry.name, icon = entry.icon } end
+    if member then table.insert(queue, 1, { member = member, spell = entry.name, icon = entry.icon }) end
   end
-  autoButton.best = best
-  if best then
-    autoButton:SetAttribute("type", "spell")
-    autoButton:SetAttribute("spell", best.spell)
-    autoButton:SetAttribute("unit", best.member.unit)
-  else
-    autoButton:SetAttribute("type", nil)
-  end
-
+  SetQueue(autoButton, queue, true, nil)
+  local best = queue[1]
+  SetAttr(autoButton, "type1", best and "spell" or nil)
+  SetAttr(autoButton, "spell1", best and best.spell or nil)
+  SetAttr(autoButton, "unit1", best and best.member.unit or nil)
 
   -- Righteous Fury: on with a click, off with a right click
   rfButton:SetAttribute("type1", "spell")
@@ -1268,7 +1814,8 @@ local function UpdateSecure()
     button:Show()
     x = x + SIZE + GAP
   end
-  Place(autoButton)
+  local hidden = BlessingsHidden()
+  if hidden then autoButton:Hide() else Place(autoButton) end
   if rf.known and db.showRF then Place(rfButton) else rfButton:Hide() end
   if sealButton.spell and db.showSeal then Place(sealButton) else sealButton:Hide() end
   holder:SetSize(math.max(SIZE, x - GAP), SIZE)
@@ -1277,9 +1824,15 @@ local function UpdateSecure()
   -- my blessing (all of them with /btl classes)
   x = 0
   local pad, dir = db.edge + 1, db.classDir
-  if classRow.pad ~= pad or classRow.dir ~= dir then
-    classRow.pad, classRow.dir = pad, dir
-    local away = GAP + pad + 4
+  -- (the medal goes over a button and the ribbon under it: room for them)
+  local above, below = MarkReach(SIZE, pad)
+  local upDown = dir == "up" or dir == "down"
+  local across = upDown and above + below or 2 * pad
+  if classRow.pad ~= pad or classRow.dir ~= dir or classRow.above ~= above or classRow.below ~= below then
+    classRow.pad, classRow.dir, classRow.above, classRow.below = pad, dir, above, below
+    -- (under the bar: what is over the first button must not touch it; over
+    -- the bar: what is under them)
+    local away = GAP + (dir == "down" and above or below) + 4
     classRow:ClearAllPoints()
     if dir == "down" then classRow:SetPoint("TOPLEFT", holder, "BOTTOMLEFT", 0, -away)
     elseif dir == "left" then classRow:SetPoint("BOTTOMRIGHT", autoButton, "TOPRIGHT", 0, away)
@@ -1294,25 +1847,35 @@ local function UpdateSecure()
     elseif dir == "left" then button:SetPoint("RIGHT", classRow, "RIGHT", -x, 0)
     else button:SetPoint("LEFT", classRow, "LEFT", x, 0) end
     button:Show()
-    x = x + size + GAP + 2 * pad + 5 -- (room for the light)
+    x = x + size + GAP + across + 5 -- (room for the light)
   end
   for _, task in ipairs(list) do
-    if task.missing > 0 or db.showClasses then
-    local button = ClassButton(task.class)
+    if not hidden and (task.missing > 0 or db.showClasses) then
+    local button = ClassButton(task.key, task.class)
     button.task = task
     -- Left: the Greater Blessing (or the normal one without it); right: normal
     local left = task.gtarget or task.next or task.lowestUnit
     if not task.gspell then left = task.next or task.lowestUnit end
-    button:SetAttribute("spell1", task.gspell or task.spell)
+    local right = task.next or task.lowestUnit
+    -- (far: no cast)
+    if left and left.problem == "far" then left = nil end
+    if right and right.problem == "far" then right = nil end
+    button.far = not left
+    button:SetAttribute("spell1", left and (task.gspell or task.spell) or nil)
     button:SetAttribute("unit1", left and left.unit or nil)
-    button:SetAttribute("spell2", task.spell)
-    button:SetAttribute("unit2", (task.next or task.lowestUnit) and (task.next or task.lowestUnit).unit or nil)
+    button:SetAttribute("spell2", right and task.spell or nil)
+    button:SetAttribute("unit2", right and right.unit or nil)
+    local needing = {}
+    AddNeeding(needing, task, fighting)
+    SortQueue(needing)
+    button.greater = task.gspell ~= nil
+    SetQueue(button, needing, not button.greater or nil, true)
     PlaceClass(button, task.soon and SOON_SIZE or SIZE)
-    shown[task.class] = true
+    shown[task.key] = true
     end
   end
-  for class, button in pairs(classButtons) do
-    if not shown[class] then
+  for key, button in pairs(classButtons) do
+    if not shown[key] then
       button:Hide()
       button.task = nil
     end
@@ -1566,9 +2129,9 @@ end
 local function UpdateLook()
   local anything = false
 
-  local best = autoButton.best
+  local best = NextEntry(autoButton)
+  autoButton.best = best
   autoButton.icon:SetTexture(best and best.icon or "Interface\\Icons\\Spell_Holy_FistOfJustice")
-  autoButton.icon:SetDesaturated(not best)
   -- (how many are without it; nobody: the time left of the first to run out)
   local total, none, lowest = 0, 0, nil
   for _, task in pairs(tasks) do
@@ -1577,6 +2140,8 @@ local function UpdateLook()
   end
   autoButton.text:SetText(none > 0 and none or (lowest and FormatTime(lowest)) or "")
   Need(autoButton, total > 0 or #reminders > 0)
+  -- (grey: nobody to bless, or the next one is far)
+  autoButton.icon:SetDesaturated(not best or best.member.problem == "far" or (total == 0 and #reminders == 0))
   anything = total > 0 or #reminders > 0
   ShowReminders()
 
@@ -1601,7 +2166,19 @@ local function UpdateLook()
   for _, button in pairs(classButtons) do
     local task = button.task
     if task then
+      -- (in a fight the buttons stay, but what they show goes on)
+      -- (another blessing picked meanwhile: the cast can't change until it ends,
+      -- so the icon doesn't either)
+      local now = tasks[button.key]
+      if now and (now.blessing == task.blessing or not InCombatLockdown()) then task = now end
+      button.task = task
+      if InCombatLockdown() and not button.greater then
+        local entry = NextEntry(button)
+        button.far = not entry or entry.member.problem == "far"
+      end
       button.icon:SetTexture(task.gicon or task.icon)
+      ClassMark(button)
+      button.icon:SetDesaturated(button.far) -- (grey: nobody of it close enough)
       if task.none > 0 then
         button.text:SetText(task.none)
         button.text:SetTextColor(1, 0.3, 0.25)
@@ -1614,12 +2191,14 @@ local function UpdateLook()
       button:SetAlpha(task.soon and not task.urgent and db.soonOpacity / 100 or (task.missing > 0 or db.showClasses) and 1 or 0)
       -- (running out: a light in the class colour goes round, twice as fast in the last minute)
       if task.soon and db.urgentLight then
-        local r, g, b = ClassColor(button.class)
+        local r, g, b = StrongClassColor(button.class)
         Glow(button, r, g, b, true, task.urgent and LAP / 2 or LAP)
       elseif button.glow then Glow(button) end
       anything = anything or task.missing > 0
     end
   end
+
+  UpdateFlyout()
 
   -- All done: the bar steps back
   holder.idle = not anything
@@ -1647,6 +2226,164 @@ function Dirty()
   if scheduled or not initialized then return end
   scheduled = true
   C_Timer.After(0.2, Refresh)
+end
+
+-- On a ready check: who still lacks my blessings (or has them running out).
+-- A band across the top of the screen, like a raid warning, with the classes
+-- and how many of each; or a line in my own chat (the options)
+local BANNER_ICON, BANNER_FOR = 28, 6 -- (icon size; seconds it stays)
+local BANNER_FADE = 70 -- (the ends fade out over this much, like Glass's chat)
+local banner
+
+-- A texture that fades from clear to colour across its width (or the other way)
+local function Fade(texture, r, g, b, a, clearFirst)
+  texture:SetColorTexture(1, 1, 1, 1)
+  local clear, strong = CreateColor(r, g, b, 0), CreateColor(r, g, b, a)
+  if clearFirst then texture:SetGradient("HORIZONTAL", clear, strong)
+  else texture:SetGradient("HORIZONTAL", strong, clear) end
+end
+
+local function ShowBanner(items, done)
+  if not banner then
+    banner = CreateFrame("Frame", nil, UIParent)
+    banner:SetFrameStrata("HIGH")
+    banner:SetPoint("TOP", UIParent, "TOP", 0, -170)
+    banner:SetHeight(BANNER_ICON + 16)
+    -- (no hard sides: the back and the gold lines fade out at both ends)
+    local function Band(layer, height, side, r, g, b, a)
+      local left = banner:CreateTexture(nil, layer)
+      left:SetPoint(side.."LEFT")
+      left:SetWidth(BANNER_FADE)
+      Fade(left, r, g, b, a, true)
+      local right = banner:CreateTexture(nil, layer)
+      right:SetPoint(side.."RIGHT")
+      right:SetWidth(BANNER_FADE)
+      Fade(right, r, g, b, a, false)
+      local middle = banner:CreateTexture(nil, layer)
+      middle:SetPoint("TOPLEFT", left, "TOPRIGHT")
+      middle:SetPoint("BOTTOMRIGHT", right, "BOTTOMLEFT")
+      middle:SetColorTexture(r, g, b, a)
+      -- (a line: its own height; the back: all the way down)
+      if height then
+        left:SetHeight(height)
+        right:SetHeight(height)
+      else
+        left:SetPoint("BOTTOMLEFT")
+        right:SetPoint("BOTTOMRIGHT")
+      end
+    end
+    Band("BACKGROUND", nil, "TOP", 0.03, 0.02, 0.01, 0.85)
+    Band("BORDER", 1, "TOP", 1, 0.82, 0.25, 0.9)
+    Band("BORDER", 1, "BOTTOM", 1, 0.82, 0.25, 0.9)
+    banner.label = banner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    banner.icons = {}
+    -- (in softly, and out softly after a while)
+    banner.fade = banner:CreateAnimationGroup()
+    local fadeIn = banner.fade:CreateAnimation("Alpha")
+    fadeIn:SetFromAlpha(0) fadeIn:SetToAlpha(1) fadeIn:SetDuration(0.25) fadeIn:SetOrder(1)
+    banner.fadeOut = banner.fade:CreateAnimation("Alpha")
+    banner.fadeOut:SetFromAlpha(1) banner.fadeOut:SetToAlpha(0) banner.fadeOut:SetDuration(1) banner.fadeOut:SetOrder(2)
+    banner.fade:SetToFinalAlpha(true)
+    banner.fade:SetScript("OnFinished", function () banner:Hide() end)
+  end
+  local x = BANNER_FADE * 0.6
+  banner.label:ClearAllPoints()
+  banner.label:SetPoint("LEFT", x, 0)
+  if done then
+    banner.label:SetText("Everyone has your blessings")
+    banner.label:SetTextColor(0.5, 1, 0.5)
+  else
+    banner.label:SetText("Still to bless")
+    banner.label:SetTextColor(1, 0.82, 0.25)
+  end
+  x = x + banner.label:GetStringWidth() + 14
+  for i, item in ipairs(items) do
+    local icon = banner.icons[i]
+    if not icon then
+      icon = CreateFrame("Frame", nil, banner)
+      icon:SetSize(BANNER_ICON, BANNER_ICON)
+      icon.edge = icon:CreateTexture(nil, "BORDER")
+      icon.edge:SetPoint("TOPLEFT", -2, 2)
+      icon.edge:SetPoint("BOTTOMRIGHT", 2, -2)
+      icon.tex = icon:CreateTexture(nil, "ARTWORK")
+      icon.tex:SetAllPoints()
+      icon.count = icon:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+      icon.count:SetPoint("LEFT", icon, "RIGHT", 4, 0)
+      icon.count:SetTextColor(1, 0.35, 0.25)
+      banner.icons[i] = icon
+    end
+    if item.class then
+      SetClassIcon(icon.tex, item.class)
+      icon.edge:SetColorTexture(StrongClassColor(item.class))
+    else
+      icon.tex:SetTexture(item.icon)
+      icon.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+      icon.edge:SetColorTexture(1, 0.82, 0.25, 1)
+    end
+    icon.count:SetText(item.count or "")
+    icon:ClearAllPoints()
+    icon:SetPoint("LEFT", banner, "LEFT", x, 0)
+    icon:Show()
+    x = x + BANNER_ICON + 6 + (item.count and icon.count:GetStringWidth() + 12 or 4)
+  end
+  for i = #items + 1, #banner.icons do banner.icons[i]:Hide() end
+  banner:SetWidth(x + BANNER_FADE * 0.6)
+  banner.fadeOut:SetStartDelay(done and 2.5 or BANNER_FOR)
+  banner.fade:Stop()
+  banner:SetAlpha(0)
+  banner:Show()
+  banner.fade:Play()
+end
+
+-- (test: shown even alone, as the options say, or the banner if they say nothing)
+local function ReadySummary(test)
+  local show = db.readyShow
+  if test and show == "off" then show = "banner" end
+  if show == "off" or not isPaladin or not (test or IsInGroup()) then return end
+  Refresh()
+  local refreshAt = RefreshAt()
+  local parts, list, items, byClass = {}, {}, {}, {}
+  -- (all of them: the class ones and those of single players)
+  for _, task in pairs(tasks) do list[#list + 1] = task end
+  table.sort(list, function (x, y)
+    if x.class ~= y.class then return x.class < y.class end
+    return tostring(x.key) < tostring(y.key)
+  end)
+  for _, task in ipairs(list) do
+    local count, far = 0, 0
+    for _, member in ipairs(task.members) do
+      if member.left < refreshAt and member.problem ~= "offline" and member.problem ~= "dead" then
+        count = count + 1
+        if member.problem == "far" then far = far + 1 end
+      end
+    end
+    if count > 0 then
+      local class = (LOCALIZED_CLASS_NAMES_MALE or {})[CLASSES[task.class]] or CLASSES[task.class]
+      parts[#parts + 1] = class.." x"..count.." ("..task.spell..(far > 0 and (", "..far.." far") or "")..")"
+      -- (one icon for each class, however many blessings it lacks)
+      local item = byClass[task.class]
+      if not item then
+        item = { class = task.class, count = 0 }
+        byClass[task.class] = item
+        items[#items + 1] = item
+      end
+      item.count = item.count + count
+    end
+  end
+  for _, reminder in ipairs(reminders) do
+    if reminder.entry.name then
+      parts[#parts + 1] = reminder.entry.name
+      items[#items + 1] = { icon = reminder.entry.icon }
+    end
+  end
+  if show == "banner" or show == "both" then ShowBanner(items, #items == 0) end
+  if show == "chat" or show == "both" then
+    if #parts == 0 then
+      Print("ready check: everyone has your blessings.")
+    else
+      Print("ready check, still to cast: "..table.concat(parts, ", "))
+    end
+  end
 end
 
 ------------------------------------------------------------------------
@@ -1718,6 +2455,8 @@ local function CreateWindow()
   window.title:SetText("By The Light")
 
   local close = CreateFrame("Button", nil, window, "UIPanelCloseButton")
+  -- (the game's own way to close it is blocked in a fight)
+  close:SetScript("OnClick", function () window:Hide() end)
   close:SetPoint("TOPRIGHT", 2, 2)
 
   local gear = CreateFrame("Button", nil, window)
@@ -1861,8 +2600,19 @@ local function CreateWindow()
     button:SetScript("OnLeave", function () GameTooltip:Hide() end)
     return button
   end
-  window.auto = Action("Auto", 70, function () AutoAssign() window:Update() end,
-    "Shares the blessings and the auras out among the paladins. The group leader changes everyone's; otherwise only yours (and of those who allow it).")
+  window.auto = Action("Auto", 70, function ()
+      AutoAssign()
+      window:Update()
+      -- (says why a row stayed as it was)
+      local kept = {}
+      for _, paladin in ipairs(GroupPaladins()) do
+        if not CanEdit(paladin) then kept[#kept + 1] = FirstName(paladin) end
+      end
+      if #kept > 0 then
+        Print("not changed: "..table.concat(kept, ", ")..". Only the group leader can, or they allow it (\"Others may change mine\", or \"Free Assignment\" in PallyPower).")
+      end
+    end,
+    "Shares the blessings and the auras out among the paladins, by class and by role (tank, healer, damage) when everyone of a class has the same one. The group leader changes everyone's; otherwise only yours (and of those who allow it).")
   window.clear = Action("Clear", 70, function () ClearAssignments() window:Update() end,
     "Takes away the blessings: everyone's if you are the group leader, otherwise only yours.")
   window.refresh = Action("Refresh", 70, function () Send("REQ") SendSelf() window:Update() end,
@@ -2040,52 +2790,70 @@ local function BuildOptions()
   local function Percent(value) return value.."%" end
   local function Minutes(value) return value == 0 and "Off" or value.." min" end
 
-  Header("Bar")
+  -- (most used first; each part says what it is for)
+  Header("Blessings")
+  Slider("refreshTime", "Recast with less than", 1, 30, 1, "A blessing with less time left than this counts as missing, and its button lights up.", Minutes)
+  Slider("readyTime", "After a ready check", 0, 30, 1, "Recasts earlier for 2 minutes after a ready check, or until the fight starts: with less time left than this. Off: the time above counts.", Minutes)
+  Checkbox("saveSymbols", "Save Symbols of Kings", "When only one player of a class needs a blessing, casts the normal one: it lasts as long and uses no Symbol of Kings.")
+  Dropdown("readyShow", "On a ready check, show", { { "banner", "Banner on the screen" }, { "chat", "Line in the chat" },
+    { "both", "Both" }, { "off", "Nothing" } },
+    "On a ready check, shows you (nobody else sees it) the classes that still need your blessings and how many of each, and if your Righteous Fury or Oath of Light is missing.")
+  Checkbox("waitAll", "Greater Blessings wait for the whole class", "Casts no Greater Blessing while someone of that class is dead or too far, so nobody is left out.")
+  Dropdown("windowLayout", "Who gives what: layout", { { "horizontal", "A row per paladin" }, { "vertical", "A column per paladin" } },
+    "How the window with who gives which blessing is laid out.")
+  Button("Who gives what", "Open", function () BTL.ToggleWindow() end, "Opens the window with who gives which blessing (also /btl, or a right click on the main button).")
+
+  Header("Blessing buttons")
+  Checkbox("hideSolo", "Hide when solo", "Hides the blessing buttons while you are not in a group. Reminders and auras still show.")
+  Checkbox("hideParty", "Hide in a party", "Hides the blessing buttons in a party (in a raid they always show). Reminders and auras still show.")
+  Checkbox("showClasses", "Show every class", "Shows a button for each class you bless, even when it has your blessing. Off: only the classes that need it.")
+  Dropdown("classDir", "Class buttons go", { { "right", "Right" }, { "left", "Left" }, { "up", "Up" }, { "down", "Down" } },
+    "Which way the class buttons line up from the main button.")
+  Slider("edge", "Class color border", 0, 6, 1, "How thick the class color around each class button is.",
+    function (value) return value == 0 and "Off" or tostring(value) end)
+  Dropdown("classMark", "Show the class with", { { "color", "Border color only" }, { "icon", "Class icon in a corner" },
+    { "name", "Class name" }, { "medal", "Medal" }, { "half", "Half and half" }, { "flip", "Turning card" }, { "ribbon", "Ribbon" } },
+    "How a class button says which class it is for, besides the color of its border. Medal: the class icon on the top edge. Half and half: the class in one half, the blessing in the other. Turning card: turns between the blessing and the class. Ribbon: a band in the class color with its short name.")
+  Checkbox("urgentLight", "Glow when running out", "A light in the class color goes around a class button while its blessing runs out, faster in the last minute.")
+  Slider("soonOpacity", "Opacity when running out", 20, 100, 5, "How visible a class button is while its blessing is running out but not yet gone.", Percent)
+  Slider("idleOpacity", "Opacity when all done", 0, 100, 5, "How visible the bar is when everyone has your blessings. With the mouse over it, it shows in full.", Percent)
+
+  Header("Extra buttons")
+  Checkbox("showRF", "Righteous Fury button", "Adds a Righteous Fury button next to the main button. Click: turn it on. Right click: turn it off.")
+  Checkbox("showSeal", "Seal button", "Adds a seal button next to the main button. Click: cast the seal. Right click: pick the next seal.")
+
+  Header("Size and position")
   -- (kept as 1 = 100%, like /btl scale)
-  AddSlider(Settings.RegisterProxySetting(category, "BYTHELIGHT_SCALE", Settings.VarType.Number, "Scale", 100,
+  AddSlider(Settings.RegisterProxySetting(category, "BYTHELIGHT_SCALE", Settings.VarType.Number, "Bar size", 100,
     function () return math.floor(db.scale * 100 + 0.5) end,
     function (value) db.scale = value / 100 Apply() end),
-    50, 200, 5, "The size of the whole bar.", Percent)
-  Slider("edge", "Class color thickness", 0, 6, 1, "The thickness of the class color around each class button.",
-    function (value) return value == 0 and "Off" or tostring(value) end)
-  Slider("idleOpacity", "Opacity when done", 0, 100, 5, "The opacity of the bar when there is nothing to cast. Hovering over it shows it in full.", Percent)
-  Slider("soonOpacity", "Opacity when running out", 20, 100, 5, "The opacity of a class button when its blessing is only running out.", Percent)
-  Checkbox("urgentLight", "Light when running out", "A light in the class color goes around a class button while its blessing is running out, faster in the last minute.")
-  Checkbox("showClasses", "Always show all classes", "Shows every class button, not only those that need your blessing.")
-  Dropdown("classDir", "Class buttons direction", { { "right", "Right" }, { "left", "Left" }, { "up", "Up" }, { "down", "Down" } },
-    "The direction in which the class buttons line up from the bar.")
-  Checkbox("showRF", "Righteous Fury button", "Adds a Righteous Fury button to the bar.")
-  Checkbox("showSeal", "Seal button", "Adds a seal button to the bar.")
-  Checkbox("locked", "Lock position", "Prevents the bar from being moved with Shift-drag.")
-  Button("Position", "Reset", ResetPosition, "Moves the bar back to the center of the screen.")
+    50, 200, 5, "The size of all the buttons.", Percent)
+  Checkbox("locked", "Lock the bar", "Stops the bar from moving. Unlocked, hold Shift and drag a button to move it.")
+  Button("Bar position", "Reset", ResetPosition, "Puts the bar back in the middle of the screen.")
 
-  Header("Text")
-  Slider("textSize", "Text size", 50, 200, 10, "The size of the text on the buttons.", Percent)
+  Header("Button text")
+  Slider("textSize", "Size", 50, 200, 10, "The size of the numbers and times on the buttons.", Percent)
   Dropdown("font", "Font", { { "default", "Default" }, { "friz", "Friz Quadrata" }, { "arial", "Arial Narrow" },
-    { "morpheus", "Morpheus" }, { "skurri", "Skurri" } }, "The font of the text on the buttons.")
-  Dropdown("outline", "Text outline", { { "default", "Default" }, { "none", "None" }, { "OUTLINE", "Thin" },
-    { "THICKOUTLINE", "Thick" } }, "The outline around the text on the buttons.")
+    { "morpheus", "Morpheus" }, { "skurri", "Skurri" } }, "The font of the numbers and times on the buttons.")
+  Dropdown("outline", "Outline", { { "default", "Default" }, { "none", "None" }, { "OUTLINE", "Thin" },
+    { "THICKOUTLINE", "Thick" } }, "The dark edge around the numbers and times, so they can be read on any icon.")
 
-  Header("Blessings")
-  Slider("refreshTime", "Renew below", 1, 30, 1, "A blessing with less time left than this needs casting again.", Minutes)
-  Slider("readyTime", "Renew below after a ready check", 0, 30, 1, "The same, for 2 minutes after a ready check or until the fight starts.", Minutes)
-  Checkbox("saveSymbols", "Save Symbols of Kings", "Casts the normal blessing when only one player of a class needs it.")
-  Checkbox("waitAll", "Greater waits for everyone", "Casts no Greater Blessing while a player of the class is dead or far.")
-  Dropdown("windowLayout", "Assignments layout", { { "horizontal", "Horizontal" }, { "vertical", "Vertical" } },
-    "Horizontal: one row for each paladin. Vertical: one column for each paladin.")
-  Button("Assignments", "Open", function () BTL.ToggleWindow() end, "Opens the window with who gives which blessing.")
-
-  Header("Reminders on the screen")
+  -- (each reminder under the role it is for; what they share comes after)
+  Header("Tank reminder")
   Dropdown("remindRF", "Righteous Fury", { { "auto", "When tanking" }, { "always", "Always" }, { "off", "Off" } },
-    "Reminds you when Righteous Fury is about to run out, or is missing in a group or a fight. When tanking: with the tank role or the Holy Shield talent.")
-  Checkbox("remindOath", "Oath of Light", "The same for your Oath of Light, while you are in a group.")
-  Slider("remindTime", "Remind below", 1, 10, 1, "Reminds you with less time left than this. After a ready check, the time set for blessings counts if it is longer.", Minutes)
-  Slider("remindSize", "Icon size", 24, 80, 4, "The size of the reminders.", tostring)
-  Button("Position", "Move", function () BTL.MoveReminders() end, "Shows the reminders so that you can drag them. Click again when done.")
+    "Shows an icon on the screen when Righteous Fury is running out, or is off in a group or a fight. When tanking: only with the tank role or the Holy Shield talent.")
+
+  Header("Healer reminder")
+  Checkbox("remindOath", "Oath of Light", "Shows an icon on the screen when your Oath of Light is running out, or is missing in a group. Only with the Oath of Light talent.")
+
+  Header("Reminder look")
+  Slider("remindTime", "Remind with less than", 1, 10, 1, "Shows the reminder when less time than this is left. After a ready check, the blessings' time counts if it is longer.", Minutes)
+  Slider("remindSize", "Icon size", 24, 80, 4, "The size of the reminder icons.", tostring)
+  Button("Reminder position", "Move", function () BTL.MoveReminders() end, "Shows the reminders so you can drag them. Click again when done.")
 
   Header("Auras on the stance bar")
-  Checkbox("auraLight", "Light on auras", "A light goes around an aura that should be on and isn't, in the color of its paladin. Red: two paladins have the same aura.")
-  Checkbox("auraNames", "Paladin names", "Shows the name of the paladin above their aura.")
+  Checkbox("auraLight", "Glow on a missing aura", "A light goes around the aura you should have on but don't, in the color of its paladin. Red: two paladins have the same aura.")
+  Checkbox("auraNames", "Paladin names", "Shows over each aura the name of the other paladin who has it.")
   Slider("auraNameSize", "Name size", 6, 16, 1, "The size of those names.", tostring)
 
   Settings.RegisterAddOnCategory(category)
@@ -2119,7 +2887,10 @@ local function CreateBar()
     GameTooltip:AddLine("By The Light", 1, 0.82, 0.25)
     local best = self.best
     if best then
-      GameTooltip:AddLine("Next: "..best.spell.." on "..FirstName(best.member.name), 1, 1, 1)
+      GameTooltip:AddLine("Next: "..best.spell.." on "..FirstName(best.member.name)
+        ..(best.member.problem == "far" and " (far)" or ""), 1, 1, 1)
+    elseif self.far then
+      GameTooltip:AddLine("Those without your blessing are too far", 1, 0.6, 0.2)
     else
       GameTooltip:AddLine("Everyone has your blessings", 0.5, 1, 0.5)
     end
@@ -2240,6 +3011,11 @@ events:SetScript("OnEvent", function (self, event, ...)
     db.assign = db.assign or {}
     db.auraAssign = db.auraAssign or {}
     db.normal = db.normal or {}
+    -- (who had my blessings before a /reload: the game may be hiding the buffs)
+    for key, ends in pairs(db.blessed or {}) do
+      if ends > time() then expires[key] = GetTime() + ends - time() end
+    end
+    db.blessed = nil
     assign, auraAssign, normal = db.assign, db.auraAssign, db.normal
     -- (saved by 0.1.0: Salvation and Light)
     for _, list in pairs(assign) do
@@ -2255,11 +3031,21 @@ events:SetScript("OnEvent", function (self, event, ...)
     return
   end
 
+  if event == "PLAYER_LOGOUT" then
+    db.blessed = {}
+    for key, ends in pairs(expires) do
+      local left = math.min(ends - GetTime(), BLESSING_TIME)
+      if left > 0 then db.blessed[key] = math.floor(time() + left) end
+    end
+    return
+  end
+
   if event == "PLAYER_LOGIN" then
     local _, class = UnitClass("player")
     isPaladin = class == "PALADIN"
     if not isPaladin then return end
     self:RegisterEvent("PLAYER_ENTERING_WORLD")
+    self:RegisterEvent("PLAYER_LOGOUT")
     self:RegisterEvent("SPELLS_CHANGED")
     self:RegisterEvent("GROUP_ROSTER_UPDATE")
     self:RegisterEvent("CHAT_MSG_ADDON")
@@ -2295,7 +3081,8 @@ events:SetScript("OnEvent", function (self, event, ...)
   -- My own casts: the game may hide the buffs in a fight, but not these
   if event == "UNIT_SPELLCAST_SENT" then
     local _, target, _, id = ...
-    if Readable(id) and id == OATH_ID then self.oathTarget = CleanName(target) end
+    self.sentTarget = CleanName(target)
+    if Readable(id) and id == OATH_ID then self.oathTarget = self.sentTarget end
     return
   end
   if event == "UNIT_SPELLCAST_SUCCEEDED" then
@@ -2307,6 +3094,8 @@ events:SetScript("OnEvent", function (self, event, ...)
     elseif id == OATH_ID then
       oath.ends, oath.on = GetTime() + OATH_TIME, self.oathTarget or oath.on
       Dirty()
+    else
+      BlessingCast(id, self.sentTarget)
     end
     return
   end
@@ -2346,12 +3135,18 @@ events:SetScript("OnEvent", function (self, event, ...)
   if event == "READY_CHECK" then
     readyUntil = GetTime() + READY_FOR
     Dirty()
+    -- (a moment later: the buffs read again first)
+    C_Timer.After(0.5, ReadySummary)
     return
   end
 
   if event == "PLAYER_REGEN_DISABLED" then
     readyUntil = 0 -- (the fight started)
     HideFlyout()
+    -- (the last chance to give the buttons their players)
+    BuildTasks()
+    BuildReminders()
+    UpdateSecure(true)
     return
   end
 
@@ -2396,6 +3191,8 @@ SlashCmdList.BYTHELIGHT = function (text)
     db.showSeal = not db.showSeal
     Print(db.showSeal and "seal button shown." or "seal button hidden.")
     Dirty()
+  elseif text == "ready" then
+    ReadySummary(true)
   elseif text == "classes" then
     if InCombatLockdown() then Print("not during combat.") return end
     db.showClasses = not db.showClasses
@@ -2415,6 +3212,6 @@ SlashCmdList.BYTHELIGHT = function (text)
   elseif text == "" then
     BTL.ToggleWindow()
   else
-    Print("/btl (who gives what), /btl options, /btl report, /btl lock, /btl move, /btl reset, /btl classes, /btl rf, /btl seal, /btl scale 1.2")
+    Print("/btl (who gives what), /btl options, /btl report, /btl ready (ready check test), /btl lock, /btl move, /btl reset, /btl classes, /btl rf, /btl seal, /btl scale 1.2")
   end
 end

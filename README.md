@@ -13,6 +13,8 @@ This is a first version. Bug reports are welcome in [Issues](https://github.com/
 - One button that blesses the next player who needs it.
 - A class button shows only while that class needs your blessing. Left click casts the Greater Blessing, right click the normal one.
 - Symbols of Kings are saved: no Greater Blessing while someone of the class is dead or far, or when only one player needs it.
+- Auto shares the blessings out by class and role.
+- A banner on ready check shows which classes still need your blessing.
 
 **Auras**
 - The auras light up on the game's stance bar, in the color of each paladin. Red when two paladins have the same one.
