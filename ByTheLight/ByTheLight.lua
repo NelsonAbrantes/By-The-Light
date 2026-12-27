@@ -140,6 +140,9 @@ local ROLE_PRIORITY = {
   HEALER = {
     DRUID   = { 1, 3 },
   },
+  FERAL = {
+    DRUID   = { 3, 2, 1 },
+  },
   DAMAGER = {
     PALADIN = { 2, 3, 1 },
     SHAMAN  = { 3, 1, 2 },
@@ -561,13 +564,6 @@ end
 ------------------------------------------------------------------------
 -- Changing assignments (and telling the others)
 
-local function SetAssign(paladin, class, blessing)
-  Ensure(assign, paladin)[class] = blessing
-  if paladin == me then chosen[class] = blessing > 0 or nil end
-  Send("ASSIGN "..paladin.." "..class.." "..blessing)
-  Dirty()
-end
-
 local function SetAura(paladin, aura)
   auraAssign[paladin] = aura
   Send("AASSIGN "..paladin.." "..aura)
@@ -597,13 +593,20 @@ local function IsTank(unit)
   return false
 end
 
--- "TANK", "HEALER", "DAMAGER", or nil when the game doesn't say
+-- "TANK", "HEALER", "DAMAGER", "FERAL", or nil when the game doesn't say
 local function Role(member)
   if IsTank(member.unit) then return "TANK" end
+  local role
   if UnitGroupRolesAssigned then
-    local ok, role = pcall(UnitGroupRolesAssigned, member.unit)
-    if ok and Readable(role) and role ~= "NONE" then return role end
+    local ok, value = pcall(UnitGroupRolesAssigned, member.unit)
+    if ok and Readable(value) and value ~= "NONE" then role = value end
   end
+  -- (a druid with rage or energy is a bear or a cat right now)
+  if role ~= "HEALER" and CLASSES[member.class] == "DRUID" and UnitPowerType then
+    local ok, power = pcall(UnitPowerType, member.unit)
+    if ok and Readable(power) and (power == 1 or power == 3) then return "FERAL" end
+  end
+  if role then return role end
   if member.name == me and holyShield.known then return "TANK" end
 end
 
@@ -613,33 +616,90 @@ local function Wanted(class, role)
   return role and ROLE_PRIORITY[role] and ROLE_PRIORITY[role][name] or PRIORITY[name]
 end
 
--- The role that everyone of a class in the group has; nil: mixed or not known
-local function ClassRole(class)
-  local all
+-- What most players of a class in the group want (as many of each, or nobody
+-- of it here: the class' usual)
+local function ClassWants(class)
+  local count, best = {}, nil
+  local usual = Wanted(class)
   for _, member in ipairs(roster) do
     if member.class == class then
-      local role = Role(member)
-      if not role or (all and all ~= role) then return nil end
-      all = role
+      local wanted = Wanted(class, Role(member))
+      count[wanted] = (count[wanted] or 0) + 1
     end
   end
-  return all
+  for wanted, n in pairs(count) do
+    if not best or n > count[best] then best = wanted
+    elseif n == count[best] then best = usual end
+  end
+  return best or usual
+end
+
+-- Replaces the blessings of single players of a paladin: list[class][player]
+-- (class: only that class changes), and tells the group what changed
+local function SetOwn(paladin, list, class)
+  local old, changes = normal[paladin] or {}, {}
+  local function Change(c, player, blessing)
+    changes[#changes + 1] = WireName(paladin).." "..c.." "..WireName(player).." "..blessing
+  end
+  for c = class or 1, class or #CLASSES do
+    local before, after = old[c] or {}, list[c] or {}
+    for player in pairs(before) do
+      if not after[player] then Change(c, player, 0) end
+    end
+    for player, blessing in pairs(after) do
+      if before[player] ~= blessing then Change(c, player, blessing) end
+    end
+    Ensure(normal, paladin)[c] = list[c]
+  end
+  for i = 1, #changes, 5 do
+    Send("NASSIGN "..table.concat(changes, "@", i, math.min(i + 4, #changes)))
+  end
+end
+
+local function SetAssign(paladin, class, blessing)
+  Ensure(assign, paladin)[class] = blessing
+  if paladin == me then chosen[class] = blessing > 0 or nil end
+  Send("ASSIGN "..paladin.." "..class.." "..blessing)
+  -- (chosen by hand: for the whole class)
+  SetOwn(paladin, {}, class)
+  Dirty()
 end
 
 local function AutoAssign()
   wipe(chosen)
   local list = GroupPaladins()
   local plan = {}
-  for _, paladin in ipairs(list) do plan[paladin] = {} end
+  local own = {}
+  for _, paladin in ipairs(list) do plan[paladin], own[paladin] = {}, {} end
 
-  for class = 1, #CLASSES do
+  -- Who gives which of these blessings: [paladin] = blessing
+  -- (player: for that one alone, changing as little as possible of the class')
+  local function Share(class, wanted, player)
     -- (those I can't change keep theirs: the rest is shared by the others)
-    local free, taken = {}, {}
+    local free, taken, share, count = {}, {}, {}, 0
     for _, paladin in ipairs(list) do
-      if CanEdit(paladin) then free[paladin] = true
-      else taken[assign[paladin] and assign[paladin][class] or 0] = true end
+      if CanEdit(paladin) then
+        free[paladin] = true
+        count = count + 1
+      else
+        local theirs = player and normal[paladin] and normal[paladin][class] and normal[paladin][class][player]
+        taken[theirs or assign[paladin] and assign[paladin][class] or 0] = true
+      end
     end
-    for _, blessing in ipairs(Wanted(class, ClassRole(class))) do
+    if player then
+      for _, blessing in ipairs(wanted) do
+        if count == 0 then break end
+        if not taken[blessing] then
+          count = count - 1
+          for _, paladin in ipairs(list) do
+            if free[paladin] and plan[paladin][class] == blessing then
+              share[paladin], free[paladin], taken[blessing] = blessing, nil, true
+            end
+          end
+        end
+      end
+    end
+    for _, blessing in ipairs(wanted) do
       -- the paladin with the fewest blessings who has this one: the others
       -- are kept for the blessings only they have
       local best, bestCount
@@ -652,8 +712,23 @@ local function AutoAssign()
         end
       end
       if best then
-        plan[best][class] = blessing
+        share[best] = blessing
         free[best] = nil
+      end
+    end
+    return share
+  end
+
+  for class = 1, #CLASSES do
+    local wanted = ClassWants(class)
+    for paladin, blessing in pairs(Share(class, wanted)) do plan[paladin][class] = blessing end
+    -- (a healer among damage dealers: their own blessing)
+    for _, member in ipairs(roster) do
+      local theirs = member.class == class and Wanted(class, Role(member))
+      if theirs and theirs ~= wanted then
+        for paladin, blessing in pairs(Share(class, theirs, member.name)) do
+          if blessing ~= plan[paladin][class] then Ensure(own[paladin], class)[member.name] = blessing end
+        end
       end
     end
   end
@@ -663,6 +738,7 @@ local function AutoAssign()
       local row = Ensure(assign, paladin)
       for class = 1, #CLASSES do row[class] = plan[paladin][class] or 0 end
       Send("PASSIGN "..paladin.."@"..AssignString(paladin))
+      SetOwn(paladin, own[paladin])
     end
   end
 
@@ -716,6 +792,7 @@ local function ClearAssignments()
     ClearAll()
     Send("CLEAR")
   else
+    SetOwn(me, {})
     ClearAll(me)
     Send("PASSIGN "..me.."@"..AssignString(me))
   end
@@ -733,13 +810,19 @@ function BTL.Report()
   for _, member in ipairs(roster) do present[member.class] = true end
   for _, paladin in ipairs(GroupPaladins()) do
     local byBlessing, order = {}, {}
+    local function Gives(b, name)
+      if not byBlessing[b] then byBlessing[b] = {} order[#order + 1] = b end
+      table.insert(byBlessing[b], name)
+    end
     for class = 1, #CLASSES do
       local b = assign[paladin] and assign[paladin][class] or 0
       if b > 0 and present[class] then
-        if not byBlessing[b] then byBlessing[b] = {} order[#order + 1] = b end
-        local name = (LOCALIZED_CLASS_NAMES_MALE or {})[CLASSES[class]] or CLASSES[class]
-        table.insert(byBlessing[b], name)
+        Gives(b, (LOCALIZED_CLASS_NAMES_MALE or {})[CLASSES[class]] or CLASSES[class])
       end
+    end
+    for _, member in ipairs(roster) do
+      local players = normal[paladin] and normal[paladin][member.class]
+      if players and players[member.name] then Gives(players[member.name], FirstName(member.name)) end
     end
     local parts = {}
     for _, b in ipairs(order) do
@@ -799,7 +882,7 @@ end
 -- The same, or another one for who has it already from another paladin
 local function MyBlessing(member)
   local blessing, own = Assigned(member)
-  if not own and blessing > 0 and instead[member.name] then return instead[member.name], true, blessing end
+  if blessing > 0 and instead[member.name] then return instead[member.name], true, blessing end
   return blessing, own
 end
 
@@ -827,51 +910,76 @@ local function HasAura(unit, name)
 end
 
 -- When the blessing runs out: nil hidden (in combat), 0 not on
-local function Expiry(unit, name, previous)
+-- (length: how long it lasts, for when it is on but its time is hidden)
+local function Expiry(unit, name, previous, length)
   local found, data = HasAura(unit, name)
   if found == nil then return nil end
   if not found then return 0 end
   local ok, time = pcall(function () return data.expirationTime end)
   if ok and Readable(time) then return (time > 0) and time or math.huge end
-  return (previous and previous > 0) and previous or GetTime() + 3600
+  -- (on for a while after it should have ended: cast again)
+  if previous and previous > GetTime() - 5 then return previous end
+  return GetTime() + (length or BLESSING_TIME)
 end
 
--- Does this player have this blessing from another paladin? nil: can't tell
+-- Does this player have this blessing from another paladin, and until when does
+-- it count? (its last quarter doesn't: too little left to give another one
+-- and leave this to them). nil: can't tell
 local function FromOther(unit, blessing)
   for _, entry in ipairs({ spells.blessing[blessing], spells.greater[blessing] }) do
     if entry.name then
       local found, data = HasAura(unit, entry.name)
       if found == nil then return nil end
       if found then
+        local known, duration = pcall(function () return data.duration end)
+        if not (known and Readable(duration) and duration > 0) then duration = BLESSING_TIME end
+        local ends = Expiry(unit, entry.name, math.huge) - duration / 4
         local ok, source = pcall(function () return data.sourceUnit end)
         if ok and Readable(source) then
           local same = UnitIsUnit(source, "player")
-          if Readable(same) then return not same end
+          if Readable(same) then return not same, ends end
         end
         local got, mine = pcall(C_UnitAuras.GetAuraDataBySpellName, unit, entry.name, "HELPFUL|PLAYER")
         if not got or (mine == nil and AurasHidden()) then return nil end
-        return mine == nil
+        return mine == nil, ends
       end
     end
   end
   return false
 end
 
--- Another paladin gave them mine: the next best one that nobody gave them
+-- Another paladin gave them mine: the next best one that nobody gave them.
+-- Theirs about to run out doesn't count: mine takes its place
+-- (BTL.rescan: when that changes with time alone)
 local function ScanInstead(member)
-  local blessing, own = Assigned(member)
-  if own or blessing == 0 or chosen[member.class] then instead[member.name] = nil return end
+  local blessing = Assigned(member)
+  if blessing == 0 or chosen[member.class] then instead[member.name] = nil return end
   -- (mine changed since: the old answer is no longer true, hidden buffs or not)
   if insteadOf[member.name] ~= blessing then
     instead[member.name], insteadOf[member.name] = nil, blessing
   end
-  local taken = FromOther(member.unit, blessing)
+  local taken, counts = FromOther(member.unit, blessing)
   if taken == nil then return end -- (hidden: what we knew stays)
   local other
   if taken then
+    local now = GetTime()
+    local lasts = counts > now
     for _, b in ipairs(Wanted(member.class, Role(member))) do
-      if b ~= blessing and spells.blessing[b].known and FromOther(member.unit, b) == false then other = b break end
+      local entry, greater = spells.blessing[b], spells.greater[b]
+      if b ~= blessing and entry.known then
+        local theirs, theirCounts = FromOther(member.unit, b)
+        if lasts then
+          if theirs == false or (theirs and theirCounts <= now) then other = b break end
+        elseif theirs == false then
+          -- (one of mine still on them for long: it stays, a new one would
+          -- take its place)
+          local mine = math.max(Expiry(member.unit, entry.name) or 0,
+            greater and greater.name and Expiry(member.unit, greater.name) or 0)
+          if mine - now >= db.refreshTime * 60 then other, counts = b, mine - db.refreshTime * 60 break end
+        end
+      end
     end
+    if other then BTL.rescan = math.min(BTL.rescan or math.huge, counts) end
   end
   instead[member.name] = other
 end
@@ -890,6 +998,10 @@ local function ScanMember(member)
   local greaterTime = greater and greater.name and Expiry(member.unit, greater.name, expires[key])
   if normalTime == nil and greaterTime == nil then return end -- (hidden, in combat: what we knew stays)
   expires[key] = math.max(normalTime or 0, greaterTime or 0)
+  -- (another paladin's, in its last quarter: as good as none, mine is due)
+  local theirs, counts = FromOther(member.unit, blessing)
+  if theirs and counts <= GetTime() then expires[key] = 0
+  elseif theirs then BTL.rescan = math.min(BTL.rescan or math.huge, counts) end
 end
 
 -- A blessing of mine was cast: on from now, even if the game hides the buffs
@@ -912,6 +1024,9 @@ local function BlessingCast(id, target)
       for _, m in ipairs(roster) do
         if m == member or (greater and m.class == member.class and not Problem(m)) then
           expires[m.name.."|"..entry.name] = GetTime() + BLESSING_TIME
+          -- (the Greater one took the place of their own: cast that again)
+          local theirs = spells.blessing[MyBlessing(m)]
+          if greater and theirs and theirs ~= entry and theirs.name then expires[m.name.."|"..theirs.name] = 0 end
         end
       end
       Dirty()
@@ -942,7 +1057,16 @@ end
 
 -- Righteous Fury and my Oath of Light: when they run out
 local function ScanOwn()
-  if rf.known then rf.ends = Expiry("player", rf.name, rf.ends) or rf.ends end
+  if rf.known then
+    local now, before = GetTime(), rf.ends
+    -- (the dead lose it: known even while the game hides the buffs)
+    local dead = Flag(UnitIsDeadOrGhost, "player")
+    rf.ends = dead and 0 or Expiry("player", rf.name, before, RF_TIME) or before
+    -- (it was on: wanted again when it runs out or I die, but not when I took
+    -- it off myself)
+    if rf.ends and rf.ends > now then rf.wanted = true
+    elseif before and before - now > 5 and not dead then rf.wanted = false end
+  end
   if not oath.known then return end
   -- (nil: can't tell, in combat or too far to see; what we knew stays)
   local function Ends(member)
@@ -999,7 +1123,7 @@ local function BuildReminders()
       reminders[#reminders + 1] = { entry = entry, left = left }
     end
   end
-  if rf.known and (db.remindRF == "always" or (db.remindRF == "auto" and (holyShield.known or IsTank("player")))) then
+  if rf.known and (db.remindRF == "always" or (db.remindRF == "auto" and (rf.wanted or holyShield.known or IsTank("player")))) then
     Check(rf)
   end
   -- (alone, the Oath has nobody to protect)
@@ -1017,9 +1141,11 @@ local function BuildTasks()
   BTL.symbols = symbols
   for _, member in ipairs(roster) do
     local blessing, own, taken = MyBlessing(member)
+    -- (theirs is the same as the class' after all: one button for all of them)
+    if own and assign[me] and assign[me][member.class] == blessing then own, taken = false, nil end
     local entry = blessing > 0 and spells.blessing[blessing]
     if entry and entry.known and entry.name then
-      local key = taken and ("instead|"..member.class.."|"..blessing) or own and ("own|"..member.name) or member.class
+      local key = taken and ("instead|"..member.class.."|"..blessing) or own and ("own|"..member.class.."|"..blessing) or member.class
       local task = tasks[key]
       if not task then
         task = { class = member.class, blessing = blessing, spell = entry.name, icon = entry.icon,
@@ -1082,12 +1208,18 @@ local function BuildTasks()
       end
     end
   end
+  -- (the Greater one reaches the whole class: single players' own come after
+  -- it, or it would take their place)
+  for _, task in pairs(tasks) do
+    local class = task.own and tasks[task.class]
+    task.after = class and class.gspell and class.gtarget and class.missing > 0 or false
+  end
 end
 
 local function SortedTasks()
   local list = {}
   for _, task in pairs(tasks) do
-    if not task.own or task.taken then list[#list + 1] = task end
+    list[#list + 1] = task
   end
   table.sort(list, function (a, b)
     if a.class ~= b.class then return a.class < b.class end
@@ -1338,7 +1470,7 @@ local function AddNeeding(queue, task, fighting)
     if member.left < refreshAt and problem ~= "offline" then
       if not problem or fighting then
         queue[#queue + 1] = { member = member, spell = task.spell, icon = task.icon,
-          left = member.left, late = problem ~= nil, order = #queue }
+          left = member.left, late = problem ~= nil, after = task.after, order = #queue }
       elseif problem == "far" then
         far = true
       end
@@ -1350,6 +1482,7 @@ end
 local function SortQueue(queue)
   table.sort(queue, function (a, b)
     if a.late ~= b.late then return b.late end
+    if (a.after or false) ~= (b.after or false) then return b.after end
     if a.left ~= b.left then return a.left < b.left end
     return a.order < b.order
   end)
@@ -1726,6 +1859,8 @@ local function ClassButton(key, class)
       local greater = spells.greater[task.blessing]
       if task.taken then
         GameTooltip:AddLine("Another paladin already gave "..task.taken, 0.5, 1, 0.5, true)
+      elseif task.own then
+        GameTooltip:AddLine("Their own blessing: the rest of the class gets another", 0.5, 1, 0.5, true)
       elseif task.waiting > 0 and greater and greater.known and (BTL.symbols or 0) > 0 then
         GameTooltip:AddLine("Greater waits: "..task.waiting.." of this class dead or far", 1, 0.6, 0.2, true)
       elseif greater and greater.known and (BTL.symbols or 0) == 0 then
@@ -2213,6 +2348,7 @@ local scheduled, pendingSecure = false, false
 local function Refresh()
   scheduled = false
   if not isPaladin then return end
+  BTL.rescan = nil
   for _, member in ipairs(roster) do ScanMember(member) end
   ScanOwn()
   BuildTasks()
@@ -2552,6 +2688,9 @@ local function CreateWindow()
       cell.icon:SetPoint("TOPLEFT", 1, -1)
       cell.icon:SetPoint("BOTTOMRIGHT", -1, 1)
       cell.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+      -- (how many of the class get another one: their names in the tooltip)
+      cell.more = cell:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+      cell.more:SetPoint("BOTTOMRIGHT", 0, 1)
       cell:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
       cell:SetScript("OnClick", function (self, button)
         if not CanEdit(row.paladin) then return end
@@ -2563,6 +2702,13 @@ local function CreateWindow()
       cell:SetScript("OnEnter", function (self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:AddLine(self.tip or "None", 1, 0.82, 0.25)
+        for _, member in ipairs(roster) do
+          local players = self.players
+          if players and players[member.name] then
+            local r, g, b = ClassColor(member.class)
+            GameTooltip:AddDoubleLine(FirstName(member.name), spells.blessing[players[member.name]].name, r, g, b, 1, 0.82, 0.25)
+          end
+        end
         if CanEdit(row.paladin) then
           GameTooltip:AddLine("Click: next  Right click: previous  Shift: none", 0.7, 0.7, 0.7)
         else
@@ -2612,7 +2758,7 @@ local function CreateWindow()
         Print("not changed: "..table.concat(kept, ", ")..". Only the group leader can, or they allow it (\"Others may change mine\", or \"Free Assignment\" in PallyPower).")
       end
     end,
-    "Shares the blessings and the auras out among the paladins, by class and by role (tank, healer, damage) when everyone of a class has the same one. The group leader changes everyone's; otherwise only yours (and of those who allow it).")
+    "Shares the blessings and the auras out among the paladins, by class and by role (tank, healer, damage). Players of a class with another role get their own blessing. The group leader changes everyone's; otherwise only yours (and of those who allow it).")
   window.clear = Action("Clear", 70, function () ClearAssignments() window:Update() end,
     "Takes away the blessings: everyone's if you are the group leader, otherwise only yours.")
   window.refresh = Action("Refresh", 70, function () Send("REQ") SendSelf() window:Update() end,
@@ -2689,6 +2835,12 @@ local function CreateWindow()
         cell.icon:SetTexture(b > 0 and SpellIcon("blessing", b) or nil)
         cell.icon:SetAlpha(count[class] and 1 or 0.4)
         cell.tip = b > 0 and spells.blessing[b] and spells.blessing[b].name or nil
+        cell.players = normal[paladin] and normal[paladin][class]
+        local more = 0
+        for _, member in ipairs(roster) do
+          if cell.players and cell.players[member.name] then more = more + 1 end
+        end
+        cell.more:SetText(more > 0 and "+"..more or "")
       end
       local a = auraAssign[paladin] or 0
       row.aura.icon:SetTexture(a > 0 and SpellIcon("aura", a) or nil)
@@ -2984,6 +3136,7 @@ local function Start()
   if not ticker then
     ticker = C_Timer.NewTicker(1, function ()
       if not isPaladin then return end
+      if BTL.rescan and GetTime() > BTL.rescan then Dirty() end
       BuildTasks()
       BuildReminders()
       if not InCombatLockdown() then UpdateSecure() end
@@ -3016,6 +3169,8 @@ events:SetScript("OnEvent", function (self, event, ...)
       if ends > time() then expires[key] = GetTime() + ends - time() end
     end
     db.blessed = nil
+    if db.furyEnds and db.furyEnds > time() then rf.ends, rf.wanted = GetTime() + db.furyEnds - time(), true end
+    db.furyEnds = nil
     assign, auraAssign, normal = db.assign, db.auraAssign, db.normal
     -- (saved by 0.1.0: Salvation and Light)
     for _, list in pairs(assign) do
@@ -3033,6 +3188,9 @@ events:SetScript("OnEvent", function (self, event, ...)
 
   if event == "PLAYER_LOGOUT" then
     db.blessed = {}
+    if rf.ends and rf.ends > GetTime() then
+      db.furyEnds = math.floor(time() + math.min(rf.ends - GetTime(), RF_TIME))
+    end
     for key, ends in pairs(expires) do
       local left = math.min(ends - GetTime(), BLESSING_TIME)
       if left > 0 then db.blessed[key] = math.floor(time() + left) end
@@ -3089,7 +3247,7 @@ events:SetScript("OnEvent", function (self, event, ...)
     local _, _, id = ...
     if not Readable(id) then return end
     if id == RF_ID then
-      rf.ends = GetTime() + RF_TIME
+      rf.ends, rf.wanted = GetTime() + RF_TIME, true
       Dirty()
     elseif id == OATH_ID then
       oath.ends, oath.on = GetTime() + OATH_TIME, self.oathTarget or oath.on

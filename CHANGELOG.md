@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Auto assignment gives a player their own blessing when their role differs from the rest of the class.
+- A blessing from another paladin that is about to run out no longer counts.
+- The assignment window shows who gets another blessing than their class.
+- The Righteous Fury reminder no longer depends on the tank role, and returns after a death.
+
 ## 0.2.0
 
 - Added a banner on ready check with the classes still to bless.
