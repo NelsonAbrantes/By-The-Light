@@ -107,6 +107,15 @@ local RF_TIME = 30 * 60
 local OATH_ID = 1328548 -- Oath of Light (Forever: on one ally at a time)
 local OATH_TIME = 60 * 60
 local HOLY_SHIELD_ID = 20925 -- (who has it is a tank)
+-- The judgements that stay on the target (Forever: one from each paladin, and
+-- the same one from two of them counts once), the most useful first. Seal: its
+-- number in SEAL_IDS; name: the debuff's
+local JUDGEMENTS = {
+  { seal = 5, id = 20186 }, -- Wisdom
+  { seal = 4, id = 20185 }, -- Light
+  { seal = 2, id = 21183 }, -- the Crusader
+  { seal = 3, id = 20184 }, -- Justice (never by itself: only by hand)
+}
 local SEAL_IDS = {
   21084,   -- Seal of Righteousness
   21082,   -- Seal of the Crusader
@@ -287,7 +296,12 @@ local function ScanSpells()
   end
   Resolve(rf, RF_ID)
   Resolve(oath, OATH_ID)
+  -- (changed talents: without Holy Shield I no longer tank, though the group
+  -- may still have me as its tank; no Righteous Fury until I cast it again)
+  local shield = holyShield.known
   Resolve(holyShield, HOLY_SHIELD_ID)
+  if shield and not holyShield.known then rf.off, rf.wanted = true, false
+  elseif holyShield.known then rf.off = nil end
 
   if me then
     local info = pallys[me] or {}
@@ -378,12 +392,17 @@ local function Channel()
   if IsInGroup() then return "PARTY" end
 end
 
+-- (PallyPower knows no judgements: these go under a prefix of my own, "JUDGE
+-- paladin number@paladin number")
+BTL.PREFIX = "BYTHELIGHT"
+BTL.users = {} -- [paladin] = true: they use By The Light too
+
 local function SendNext()
   local item = table.remove(queue, 1)
   if not item then sending = false return end
   local channel = item.target and "WHISPER" or Channel()
   if channel then
-    pcall(C_ChatInfo.SendAddonMessage, PREFIX, item.msg, channel, item.target)
+    pcall(C_ChatInfo.SendAddonMessage, item.msg:find("^JUDGE ") and BTL.PREFIX or PREFIX, item.msg, channel, item.target)
   end
   C_Timer.After(0.1, SendNext)
 end
@@ -432,6 +451,16 @@ local function SendSelf(target)
   end
 
   Send("FREEASSIGN "..(db.freeassign and "YES" or "NO").." | SYMCOUNT 0 | COOLDOWNS:n:n:n:n", target)
+
+  -- (the leader tells those of the paladins without By The Light too)
+  Send("JUDGE "..WireName(me).." "..(BTL.judge[me] or 0), target)
+  if IsLeader(me) then
+    for paladin in pairs(pallys) do
+      if paladin ~= me and not BTL.users[paladin] and (BTL.judge[paladin] or 0) > 0 then
+        Send("JUDGE "..WireName(paladin).." "..BTL.judge[paladin], target)
+      end
+    end
+  end
 end
 
 local function Ensure(t, key)
@@ -561,8 +590,37 @@ local function OnMessage(sender, msg)
   if window and window:IsShown() then window:Update() end
 end
 
+function BTL.OnJudge(sender, msg)
+  sender = CleanName(sender)
+  if not sender or sender == me or not Readable(msg) then return end
+  local name, value = msg:match("^JUDGE (%S+) (%d+)$")
+  name = name and CleanName(UnwireName(name))
+  if not name then return end
+  BTL.users[sender] = true
+  if name == sender or IsLeader(sender) or (name == me and db.freeassign) then
+    value = tonumber(value)
+    BTL.judge[name] = JUDGEMENTS[value] and value or 0
+    if window and window:IsShown() then window:Update() end
+  end
+end
+
 ------------------------------------------------------------------------
 -- Changing assignments (and telling the others)
+
+function BTL.SetJudge(paladin, judgement)
+  BTL.judge[paladin] = judgement
+  Send("JUDGE "..WireName(paladin).." "..judgement)
+end
+
+-- (of the others the seals aren't known: they are thought to have them all)
+function BTL.CanJudge(paladin, i)
+  return paladin ~= me or spells.seal[JUDGEMENTS[i].seal].known
+end
+
+function BTL.JudgeName(i)
+  local info = SpellInfo(JUDGEMENTS[i].id)
+  return info and info.name or spells.seal[JUDGEMENTS[i].seal].name or "?"
+end
 
 local function SetAura(paladin, aura)
   auraAssign[paladin] = aura
@@ -579,6 +637,17 @@ local function GroupPaladins()
     return a < b
   end)
   return list
+end
+
+-- Is this player of the group offline?
+function BTL.Offline(name)
+  for _, member in ipairs(roster) do
+    if member.name == name then
+      local ok, online = pcall(UnitIsConnected, member.unit)
+      return ok and Readable(online) and not online or false
+    end
+  end
+  return false
 end
 
 local function IsTank(unit)
@@ -616,22 +685,64 @@ local function Wanted(class, role)
   return role and ROLE_PRIORITY[role] and ROLE_PRIORITY[role][name] or PRIORITY[name]
 end
 
--- What most players of a class in the group want (as many of each, or nobody
--- of it here: the class' usual)
-local function ClassWants(class)
-  local count, best = {}, nil
+-- The judgements: a different one for each paladin. Those who hit the target
+-- keep theirs on it: damage first, then tanks, and healers last
+-- (those I can't change keep theirs)
+function BTL.AutoJudge(list)
+  local rank = { DAMAGER = 1, TANK = 2, HEALER = 4 }
+  local taken, free, ranks = {}, {}, {}
+  for i, paladin in ipairs(list) do
+    if CanEdit(paladin) then
+      free[#free + 1] = paladin
+      local role
+      for _, member in ipairs(roster) do
+        if member.name == paladin then role = Role(member) end
+      end
+      ranks[paladin] = (rank[role] or 3) * 100 + i
+    else
+      taken[BTL.judge[paladin] or 0] = true
+    end
+  end
+  table.sort(free, function (a, b) return ranks[a] < ranks[b] end)
+  for _, paladin in ipairs(free) do
+    local given = 0
+    for i = 1, 3 do
+      if not taken[i] and BTL.CanJudge(paladin, i) then given = i break end
+    end
+    if given > 0 then taken[given] = true end
+    BTL.SetJudge(paladin, given)
+  end
+end
+
+-- What most players of a class in the group want. Only as many blessings as
+-- there are paladins matter: a bear and a cat want the same from one alone.
+-- As many of each: the class' usual, or the first in the group
+local function ClassWants(class, paladins)
+  local function Key(wanted)
+    local first = {}
+    for i = 1, math.min(paladins, #wanted) do first[i] = wanted[i] end
+    table.sort(first)
+    return table.concat(first)
+  end
   local usual = Wanted(class)
+  local count, order = {}, {}
   for _, member in ipairs(roster) do
     if member.class == class then
       local wanted = Wanted(class, Role(member))
-      count[wanted] = (count[wanted] or 0) + 1
+      local key = Key(wanted)
+      if not count[key] then
+        count[key] = 0
+        order[#order + 1] = wanted
+      end
+      count[key] = count[key] + 1
     end
   end
-  for wanted, n in pairs(count) do
-    if not best or n > count[best] then best = wanted
-    elseif n == count[best] then best = usual end
+  local best, most = usual, count[Key(usual)] or 0
+  for _, wanted in ipairs(order) do
+    local n = count[Key(wanted)]
+    if n > most then best, most = wanted, n end
   end
-  return best or usual
+  return best
 end
 
 -- Replaces the blessings of single players of a paladin: list[class][player]
@@ -667,7 +778,12 @@ end
 
 local function AutoAssign()
   wipe(chosen)
-  local list = GroupPaladins()
+  -- (paladins who are offline bless nobody: theirs stay as they are, and the
+  -- others share everything)
+  local list = {}
+  for _, paladin in ipairs(GroupPaladins()) do
+    if paladin == me or not BTL.Offline(paladin) then list[#list + 1] = paladin end
+  end
   local plan = {}
   local own = {}
   for _, paladin in ipairs(list) do plan[paladin], own[paladin] = {}, {} end
@@ -701,13 +817,15 @@ local function AutoAssign()
     end
     for _, blessing in ipairs(wanted) do
       -- the paladin with the fewest blessings who has this one: the others
-      -- are kept for the blessings only they have
+      -- are kept for the blessings only they have (as few: who gives it
+      -- already, so that less is cast again)
       local best, bestCount
       for _, paladin in ipairs(list) do
         local info = pallys[paladin]
         if free[paladin] and not taken[blessing] and info.blessings[blessing] then
           local count = 0
           for _ in pairs(info.blessings) do count = count + 1 end
+          if assign[paladin] and assign[paladin][class] == blessing then count = count - 0.5 end
           if not best or count < bestCount then best, bestCount = paladin, count end
         end
       end
@@ -720,7 +838,7 @@ local function AutoAssign()
   end
 
   for class = 1, #CLASSES do
-    local wanted = ClassWants(class)
+    local wanted = ClassWants(class, #list)
     for paladin, blessing in pairs(Share(class, wanted)) do plan[paladin][class] = blessing end
     -- (a healer among damage dealers: their own blessing)
     for _, member in ipairs(roster) do
@@ -769,6 +887,7 @@ local function AutoAssign()
       Send("AASSIGN "..paladin.." "..auraAssign[paladin])
     end
   end
+  BTL.AutoJudge(list)
   Dirty()
 end
 
@@ -831,6 +950,8 @@ function BTL.Report()
     end
     local a = auraAssign[paladin] or 0
     if a > 0 and spells.aura[a] and spells.aura[a].name then parts[#parts + 1] = spells.aura[a].name end
+    local j = BTL.judge[paladin] or 0
+    if j > 0 then parts[#parts + 1] = BTL.JudgeName(j) end
     local line = FirstName(paladin).." - "..table.concat(parts, "; ")
     if #parts == 0 then
       -- (nothing for the classes here)
@@ -1064,7 +1185,11 @@ local function ScanOwn()
     rf.ends = dead and 0 or Expiry("player", rf.name, before, RF_TIME) or before
     -- (it was on: wanted again when it runs out or I die, but not when I took
     -- it off myself)
-    if rf.ends and rf.ends > now then rf.wanted = true
+    if rf.ends and rf.ends > now then
+      -- (left on from when I tanked: not wanted again)
+      if not (rf.off and before and before > now and rf.ends <= before + 60) then
+        rf.wanted, rf.off = true, nil
+      end
     elseif before and before - now > 5 and not dead then rf.wanted = false end
   end
   if not oath.known then return end
@@ -1123,7 +1248,7 @@ local function BuildReminders()
       reminders[#reminders + 1] = { entry = entry, left = left }
     end
   end
-  if rf.known and (db.remindRF == "always" or (db.remindRF == "auto" and (rf.wanted or holyShield.known or IsTank("player")))) then
+  if rf.known and (db.remindRF == "always" or (db.remindRF == "auto" and not rf.off and (rf.wanted or holyShield.known or IsTank("player")))) then
     Check(rf)
   end
   -- (alone, the Oath has nobody to protect)
@@ -2145,7 +2270,12 @@ local function UpdateAuras()
         if on ~= nil then button.btlOn[paladin] = on end
         if button.btlOn[paladin] == false and not r then r, g, b = PaladinColor(paladin) end
       end
-      if #who > 1 then r, g, b = 1, 0.2, 0.15 end
+      -- (red: the same aura twice; an offline paladin has none on)
+      local count = 0
+      for _, paladin in ipairs(who) do
+        if paladin == me or not BTL.Offline(paladin) then count = count + 1 end
+      end
+      if count > 1 then r, g, b = 1, 0.2, 0.15 end
     elseif none and (auraAssign[me] or 0) == 0 then
       r, g, b = PaladinColor(me) -- no aura on, and none given to me: any will do
     end
@@ -2530,18 +2660,28 @@ local function SpellIcon(kind, i)
   return entry and entry.icon
 end
 
-local function CycleBlessing(paladin, class, step)
+-- Which blessings this paladin can give a class: those nobody else gives it
+-- (all of them taken: any, or a click would do nothing), and who gives which
+local function BlessingChoices(paladin, class)
   local info = pallys[paladin]
-  if not info then return end
-  -- (a blessing another paladin already gives this class is skipped)
-  local taken = {}
-  for other, list in pairs(assign) do
-    if other ~= paladin and pallys[other] and list[class] and list[class] > 0 then taken[list[class]] = true end
+  local givers, options, all = {}, { 0 }, { 0 }
+  for _, other in ipairs(GroupPaladins()) do
+    local b = assign[other] and assign[other][class] or 0
+    if other ~= paladin and b > 0 then givers[b] = givers[b] or other end
   end
-  local options = { 0 }
   for i = 1, #BLESSING_IDS do
-    if info.blessings[i] and not taken[i] then options[#options + 1] = i end
+    if info and info.blessings[i] then
+      all[#all + 1] = i
+      if not givers[i] then options[#options + 1] = i end
+    end
   end
+  local full = #options == 1
+  return full and all or options, givers, full
+end
+
+local function CycleBlessing(paladin, class, step)
+  if not pallys[paladin] then return end
+  local options = BlessingChoices(paladin, class)
   local current = assign[paladin] and assign[paladin][class] or 0
   local index = 1
   for i, value in ipairs(options) do if value == current then index = i end end
@@ -2568,6 +2708,48 @@ local function CycleAura(paladin, step)
   SetAura(paladin, options[index])
 end
 
+-- (a judgement another paladin already has is skipped; all of them taken: any)
+local function CycleJudge(paladin, step)
+  local taken = {}
+  for other, j in pairs(BTL.judge) do
+    if other ~= paladin and pallys[other] then taken[j] = true end
+  end
+  local options, all = { 0 }, { 0 }
+  for i = 1, #JUDGEMENTS do
+    if BTL.CanJudge(paladin, i) then
+      all[#all + 1] = i
+      if not taken[i] then options[#options + 1] = i end
+    end
+  end
+  if #options == 1 then options = all end
+  local current = BTL.judge[paladin] or 0
+  local index = 1
+  for i, value in ipairs(options) do if value == current then index = i end end
+  BTL.SetJudge(paladin, options[(index - 1 + step) % #options + 1])
+end
+
+-- What the judgement does (the game's own words, on its seal), and who has it too
+local function JudgeTooltip(cell)
+  local j = BTL.judge[cell.paladin] or 0
+  if j == 0 then
+    GameTooltip:AddLine("The judgement this paladin keeps on the target", 1, 1, 1, true)
+    return
+  end
+  -- (by its name the game gives the rank I know; the number is the first rank)
+  local seal = JUDGEMENTS[j].seal
+  local mine = spells.seal[seal].name and SpellInfo(spells.seal[seal].name)
+  local ok, text = pcall(C_Spell.GetSpellDescription, mine and mine.spellID or SEAL_IDS[seal])
+  if ok and Readable(text) and text ~= "" then GameTooltip:AddLine(text, 1, 1, 1, true) end
+  for _, other in ipairs(GroupPaladins()) do
+    if other ~= cell.paladin and BTL.judge[other] == j and not BTL.Offline(other) then
+      GameTooltip:AddLine(FirstName(other).." has this one too: only one of them counts", 1, 0.6, 0.2)
+      break
+    end
+  end
+  if cell.paladin ~= me and not BTL.users[cell.paladin] then
+    GameTooltip:AddLine("Their addon doesn't show judgements: use Report to tell them", 1, 0.6, 0.2, true)
+  end
+end
 
 local function CreateWindow()
   window = CreateFrame("Frame", "ByTheLightWindow", UIParent, "BackdropTemplate")
@@ -2634,6 +2816,9 @@ local function CreateWindow()
   local auraHeader = window:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   local AURA_Y = (#CLASSES + 1) * (CELL + 2) + 6
   auraHeader:SetText("Aura")
+  local JUDGE_X, JUDGE_Y = AURA_X + CELL + 14, AURA_Y + CELL + 4
+  local judgeHeader = window:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  judgeHeader:SetText("Judge")
 
   window.rows = {}
   -- A paladin's line (or column)
@@ -2643,13 +2828,13 @@ local function CreateWindow()
     row.swatch:ClearAllPoints()
     row.name:ClearAllPoints()
     if vertical then
-      row:SetSize(COLUMN, AURA_Y + CELL)
+      row:SetSize(COLUMN, JUDGE_Y + CELL)
       row:SetPoint("TOPLEFT", LEFT + CLASS_W + (i - 1) * COLUMN, TOP)
       row.swatch:SetPoint("TOP", 0, 0)
       row.name:SetPoint("TOP", 0, -11)
       row.name:SetWidth(COLUMN - 4)
     else
-      row:SetSize(AURA_X + CELL, CELL)
+      row:SetSize(JUDGE_X + CELL, CELL)
       row:SetPoint("TOPLEFT", LEFT, TOP - i * (CELL + 4))
       row.swatch:SetPoint("LEFT", 0, 0)
       row.name:SetPoint("LEFT", 12, 0)
@@ -2665,6 +2850,9 @@ local function CreateWindow()
     row.aura:ClearAllPoints()
     if vertical then row.aura:SetPoint("TOPLEFT", middle, -AURA_Y)
     else row.aura:SetPoint("LEFT", AURA_X, 0) end
+    row.judge:ClearAllPoints()
+    if vertical then row.judge:SetPoint("TOPLEFT", middle, -JUDGE_Y)
+    else row.judge:SetPoint("LEFT", JUDGE_X, 0) end
   end
 
   local function Row(i)
@@ -2709,6 +2897,16 @@ local function CreateWindow()
             GameTooltip:AddDoubleLine(FirstName(member.name), spells.blessing[players[member.name]].name, r, g, b, 1, 0.82, 0.25)
           end
         end
+        if self.class then
+          local _, givers, full = BlessingChoices(row.paladin, self.class)
+          local current = assign[row.paladin] and assign[row.paladin][self.class] or 0
+          if givers[current] then
+            GameTooltip:AddLine(FirstName(givers[current]).." gives this one too: only one of them counts", 1, 0.6, 0.2)
+          elseif full and current == 0 then
+            GameTooltip:AddLine("The other paladins already give every blessing", 1, 0.6, 0.2)
+          end
+        end
+        if self == row.judge then JudgeTooltip(self) end
         if CanEdit(row.paladin) then
           GameTooltip:AddLine("Click: next  Right click: previous  Shift: none", 0.7, 0.7, 0.7)
         else
@@ -2723,9 +2921,13 @@ local function CreateWindow()
       row.cells[class] = Cell(function (_, step)
         if step == 0 then SetAssign(row.paladin, class, 0) else CycleBlessing(row.paladin, class, step) end
       end)
+      row.cells[class].class = class
     end
     row.aura = Cell(function (_, step)
       if step == 0 then SetAura(row.paladin, 0) else CycleAura(row.paladin, step) end
+    end)
+    row.judge = Cell(function (_, step)
+      if step == 0 then BTL.SetJudge(row.paladin, 0) else CycleJudge(row.paladin, step) end
     end)
     window.rows[i] = row
     ArrangeRow(row, i)
@@ -2758,13 +2960,13 @@ local function CreateWindow()
         Print("not changed: "..table.concat(kept, ", ")..". Only the group leader can, or they allow it (\"Others may change mine\", or \"Free Assignment\" in PallyPower).")
       end
     end,
-    "Shares the blessings and the auras out among the paladins, by class and by role (tank, healer, damage). Players of a class with another role get their own blessing. The group leader changes everyone's; otherwise only yours (and of those who allow it).")
+    "Shares the blessings, the auras and the judgements out among the paladins, by class and by role (tank, healer, damage). Players of a class with another role get their own blessing. The group leader changes everyone's; otherwise only yours (and of those who allow it).")
   window.clear = Action("Clear", 70, function () ClearAssignments() window:Update() end,
     "Takes away the blessings: everyone's if you are the group leader, otherwise only yours.")
   window.refresh = Action("Refresh", 70, function () Send("REQ") SendSelf() window:Update() end,
     "Asks the other paladins for their blessings again.")
   window.report = Action("Report", 70, function () BTL.Report() end,
-    "Tells the group in the chat who gives which blessing.")
+    "Tells the group in the chat who gives which blessing, aura and judgement.")
   window.clear:SetPoint("LEFT", window.auto, "RIGHT", 4, 0)
   window.report:SetPoint("LEFT", window.refresh, "RIGHT", 4, 0)
 
@@ -2795,6 +2997,9 @@ local function CreateWindow()
     auraHeader:ClearAllPoints()
     if vertical then auraHeader:SetPoint("LEFT", window, "TOPLEFT", LEFT, TOP - AURA_Y - CELL / 2)
     else auraHeader:SetPoint("CENTER", window, "TOPLEFT", LEFT + AURA_X + CELL / 2, TOP - CELL / 2) end
+    judgeHeader:ClearAllPoints()
+    if vertical then judgeHeader:SetPoint("LEFT", window, "TOPLEFT", LEFT, TOP - JUDGE_Y - CELL / 2)
+    else judgeHeader:SetPoint("CENTER", window, "TOPLEFT", LEFT + JUDGE_X + CELL / 2, TOP - CELL / 2) end
     for i, row in ipairs(window.rows) do ArrangeRow(row, i) end
     window.auto:ClearAllPoints()
     window.refresh:ClearAllPoints()
@@ -2845,6 +3050,10 @@ local function CreateWindow()
       local a = auraAssign[paladin] or 0
       row.aura.icon:SetTexture(a > 0 and SpellIcon("aura", a) or nil)
       row.aura.tip = a > 0 and spells.aura[a] and spells.aura[a].name or nil
+      local j = BTL.judge[paladin] or 0
+      row.judge.paladin = paladin
+      row.judge.icon:SetTexture(j > 0 and SpellIcon("seal", JUDGEMENTS[j].seal) or nil)
+      row.judge.tip = j > 0 and BTL.JudgeName(j) or nil
       row.swatch:SetColorTexture(PaladinColor(paladin))
       row:Show()
     end
@@ -2855,9 +3064,9 @@ local function CreateWindow()
     local width, grid, bottom
     if db.windowLayout == "vertical" then
       width = math.max(LEFT * 2 + CLASS_W + #list * COLUMN, 190)
-      grid, bottom = AURA_Y + CELL, 94
+      grid, bottom = JUDGE_Y + CELL, 94
     else
-      width = math.max(LEFT * 2 + AURA_X + CELL, 480)
+      width = math.max(LEFT * 2 + JUDGE_X + CELL, 480)
       grid, bottom = (#list + 1) * (CELL + 4), 42
     end
     self.empty:SetWidth(width - LEFT * 2)
@@ -3119,6 +3328,7 @@ end
 
 local function Start()
   C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
+  C_ChatInfo.RegisterAddonMessagePrefix(BTL.PREFIX)
   me = CleanName(GetUnitName("player", true)) or UnitName("player")
   ScanSpells()
   UpdateRoster()
@@ -3163,6 +3373,8 @@ events:SetScript("OnEvent", function (self, event, ...)
     end
     db.assign = db.assign or {}
     db.auraAssign = db.auraAssign or {}
+    db.judge = db.judge or {}
+    BTL.judge = db.judge
     db.normal = db.normal or {}
     -- (who had my blessings before a /reload: the game may be hiding the buffs)
     for key, ends in pairs(db.blessed or {}) do
@@ -3170,7 +3382,8 @@ events:SetScript("OnEvent", function (self, event, ...)
     end
     db.blessed = nil
     if db.furyEnds and db.furyEnds > time() then rf.ends, rf.wanted = GetTime() + db.furyEnds - time(), true end
-    db.furyEnds = nil
+    if db.furyOff then rf.off, rf.wanted = true, false end
+    db.furyEnds, db.furyOff = nil, nil
     assign, auraAssign, normal = db.assign, db.auraAssign, db.normal
     -- (saved by 0.1.0: Salvation and Light)
     for _, list in pairs(assign) do
@@ -3188,6 +3401,7 @@ events:SetScript("OnEvent", function (self, event, ...)
 
   if event == "PLAYER_LOGOUT" then
     db.blessed = {}
+    db.furyOff = rf.off
     if rf.ends and rf.ends > GetTime() then
       db.furyEnds = math.floor(time() + math.min(rf.ends - GetTime(), RF_TIME))
     end
@@ -3221,7 +3435,8 @@ events:SetScript("OnEvent", function (self, event, ...)
 
   if event == "CHAT_MSG_ADDON" then
     local prefix, msg, _, sender = ...
-    if prefix == PREFIX then OnMessage(sender, msg) end
+    if prefix == PREFIX then OnMessage(sender, msg)
+    elseif prefix == BTL.PREFIX then BTL.OnJudge(sender, msg) end
     return
   end
 
@@ -3247,7 +3462,7 @@ events:SetScript("OnEvent", function (self, event, ...)
     local _, _, id = ...
     if not Readable(id) then return end
     if id == RF_ID then
-      rf.ends, rf.wanted = GetTime() + RF_TIME, true
+      rf.ends, rf.wanted, rf.off = GetTime() + RF_TIME, true, nil
       Dirty()
     elseif id == OATH_ID then
       oath.ends, oath.on = GetTime() + OATH_TIME, self.oathTarget or oath.on
@@ -3264,6 +3479,7 @@ events:SetScript("OnEvent", function (self, event, ...)
     UpdateRoster()
     -- (just joined: ask the others and tell them about me)
     if self.grouped and not wasGrouped then
+      rf.off = nil -- (a new group: its roles count again)
       lastSent = nil
       Send("REQ")
       SendSelf()
@@ -3285,6 +3501,7 @@ events:SetScript("OnEvent", function (self, event, ...)
   if event == "PLAYER_ENTERING_WORLD" then
     me = CleanName(GetUnitName("player", true)) or me
     self.grouped = IsInGroup()
+    if not self.grouped then rf.off = nil end
     UpdateRoster()
     Dirty()
     return

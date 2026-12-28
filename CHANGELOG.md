@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Added a Judge column to the assignment window with the judgement of each paladin, shared between By The Light users.
+- Auto assignment and Report now include the judgements.
+- Auto assignment no longer counts paladins who are offline, and changes fewer existing blessings.
+- The Righteous Fury reminder stops after changing from tank talents to others.
+- Fixed an error in Auto assignment with druids of different roles.
+- Fixed clicks on a class doing nothing when the other paladins already give every blessing.
+
 ## 0.2.1
 
 - Auto assignment gives a player their own blessing when their role differs from the rest of the class.

@@ -2,7 +2,7 @@
 
 Paladin blessings, auras and reminders with as few buttons as possible, for **WoW: Forever**.
 
-Works with PallyPower: paladins using either addon see and change the same assignments.
+Works with PallyPower: paladins using either addon see and change the same blessings and auras.
 
 This is a first version. Bug reports are welcome in [Issues](https://github.com/NelsonAbrantes/By-The-Light/issues), above all from raids.
 
@@ -15,6 +15,9 @@ This is a first version. Bug reports are welcome in [Issues](https://github.com/
 - Symbols of Kings are saved: no Greater Blessing while someone of the class is dead or far, or when only one player needs it.
 - Auto shares the blessings out by class and role: a healer among damage dealers gets their own.
 - A banner on ready check shows which classes still need your blessing.
+
+**Judgements**
+- The same window shows which judgement each paladin keeps on the target. Only By The Light users see these: `/btl report` tells the others.
 
 **Auras**
 - The auras light up on the game's stance bar, in the color of each paladin. Red when two paladins have the same one.
